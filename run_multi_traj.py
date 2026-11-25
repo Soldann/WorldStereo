@@ -16,6 +16,7 @@ from models.worldstereo_wrapper import WorldStereo
 from src.data_utils import sort_trajs, recon_sort_trajs, load_mutli_traj_dataset
 from diffusers.utils import export_to_video
 from src.retrieval_wm import SimpleMemoryBank
+from pathlib import Path
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
@@ -23,11 +24,18 @@ if __name__ == '__main__':
                         help="Model type (e.g., 'worldstereo-memory', 'worldstereo-memory-dmd')")
     parser.add_argument("--task_type", type=str, default="panorama", choices=["panorama", "reconstruction"], help="task type")
     parser.add_argument("--input_path", type=str, default="examples/panorama", help="panoramic input path")
+    parser.add_argument("--scene_name", type=str, default=None,
+                    help="Process only this scene directory below input_path")
     parser.add_argument("--output_path", type=str, default="outputs", help="Target path for output results")
     parser.add_argument("--align_nframe", type=int, default=8, help="Saving number of frames for each video clip")
     parser.add_argument("--local_files_only", action="store_true", help="If True, avoid downloading the file and return the path to the local cached file if it exists.")
     parser.add_argument("--fsdp", action="store_true", help="Enable FSDP model sharding")
     parser.add_argument("--seed", default=1024, type=int, help="Random seed")
+    parser.add_argument("--sequential_cpu_offload", action="store_true",
+                        help="Load pipeline components on demand to reduce GPU memory use")
+    parser.add_argument("--vae_tiling", action="store_true",
+                        help="Enable VAE tiling when supported by the loaded VAE")
+    parser.add_argument("--bypass-depth-and-initial-frame", action="store_true", help="Bypass deptha and using input image as first frame, for satellite input")
     args = parser.parse_args()
 
     # ── distributed setup ─────────────────────────────────────────────
@@ -72,6 +80,8 @@ if __name__ == '__main__':
         fsdp=args.fsdp,
         device_mesh=device_mesh,
         device=device,
+        sequential_cpu_offload=args.sequential_cpu_offload,
+        vae_tiling=args.vae_tiling,
     )
 
     # ── inference ──────────────────────────────────────────────────────
@@ -88,7 +98,11 @@ if __name__ == '__main__':
     rank0_log(f"Autocast dtype: {autocast_dtype if autocast_dtype else 'disabled (fp32)'}")
 
     # load data
-    if os.path.exists(f"{args.input_path}/pano_bank") or os.path.exists(f"{args.input_path}/image.png"):
+    if args.scene_name is not None:
+        scene_list = [os.path.join(args.input_path, args.scene_name)]
+        if not os.path.isdir(scene_list[0]):
+            raise FileNotFoundError(f"Scene directory does not exist: {scene_list[0]}")
+    elif os.path.exists(f"{args.input_path}/pano_bank") or os.path.exists(f"{args.input_path}/image.png"):
         scene_list = [args.input_path]
     else:
         scene_list = glob(f"{args.input_path}/*")
@@ -122,7 +136,15 @@ if __name__ == '__main__':
                 view_id = "renders"
             rank0_log(f"Scene {scene_name}: view: {view_id}, traj: {traj_id}.")
 
-            target_cameras = json.load(open(f"{scene_path}/{view_id}/{traj_id}/camera.json"))
+            base_dir = Path(scene_path) / view_id / traj_id
+
+            camera_file = (
+                base_dir / "camera.json"
+                if (base_dir / "camera.json").exists()
+                else base_dir / "cameras.json"
+            )
+
+            target_cameras = json.load(open(camera_file))
             tar_w2cs = torch.from_numpy(np.array(target_cameras["extrinsic"])).to(dtype=torch.float32, device=device)
             tar_Ks = torch.from_numpy(np.array(target_cameras["intrinsic"])).to(dtype=torch.float32, device=device)
 
@@ -150,7 +172,7 @@ if __name__ == '__main__':
 
             # prepare inputs
             meta_data = load_mutli_traj_dataset(cfg=worldstereo.cfg, input_path=scene_path, output_path=output_path, view_id=view_id, traj_id=traj_id,
-                                                device=device, ref_index=ref_index, model_type=args.model_type, task_type=args.task_type)
+                                                device=device, ref_index=ref_index, model_type=args.model_type, task_type=args.task_type, bypass_depth_and_initial_frame=args.bypass_depth_and_initial_frame)
 
             pipeline_kwargs = {k: v for k, v in meta_data.items() if v is not None}
             pipeline_kwargs.update(

@@ -709,7 +709,7 @@ class SimpleMemoryBank:
             memory_cameras = json.load(open(f"{memory_bank_path}/cameras.json"))
 
             # We share the same memory bank — preload everything into memory without saving intermediate results
-            ref_image_list = glob(f"{memory_bank_path}/images/*.png")
+            ref_image_list = glob(f"{memory_bank_path}/images/*.png") + glob(f"{memory_bank_path}/images/*.jpg")
             ref_image_list = sorted(ref_image_list)
 
             tasks = [(i, memory_cameras) for i in ref_image_list]
@@ -735,14 +735,28 @@ class SimpleMemoryBank:
             else:
                 self.ref_w2cs, self.ref_Ks, self.ref_frames, self.fnames = [], [], [], []
         else: # init the one-view simple memory bank
-            start_frame = Image.open(f"{root_path}/image.png")
+            for ext in [".png", ".jpg", ".jpeg"]:
+                if os.path.exists(f"{root_path}/image{ext}"):
+                    start_frame = Image.open(f"{root_path}/image{ext}")
+                    break
+            else:
+                raise FileNotFoundError(
+                    f"Could not find image.png, image.jpg, or image.jpeg in {root_path}"
+                )
             origin_w, origin_h = start_frame.size
             height, width = assign_scale(origin_h, origin_w, scale_map=cfg.scale_map)
             start_frame = start_frame.resize((width, height), Image.Resampling.BICUBIC)
             self.ref_frames = [start_frame]
             self.fnames = ["renders/pano_bank/image.png"]
             self.ref_w2cs = [np.eye(4)]
-            self.ref_Ks = [np.array(json.load(open(f"{root_path}/renders/traj_eloop/camera.json"))['intrinsic'][0])]
+            camera_path = glob(f"{root_path}/**/camera.json", recursive=True) + glob(f"{root_path}/**/cameras.json", recursive=True)
+            print("Loading K's from ", camera_path[0])
+
+            with open(camera_path[0]) as f:
+                cam_data = json.load(f)
+                intrinsic = cam_data.get("intrinsic", cam_data.get("intrinsics"))
+
+            self.ref_Ks = [intrinsic[0]]
 
         self.ref_w2cs = torch.from_numpy(np.stack(self.ref_w2cs, axis=0)).to(dtype=torch.float32, device=device)
         self.ref_Ks = torch.from_numpy(np.stack(self.ref_Ks, axis=0)).to(dtype=torch.float32, device=device)

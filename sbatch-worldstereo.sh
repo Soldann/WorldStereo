@@ -19,5 +19,5 @@ export HF_HOME=$TMPDIR/huggingface
 cd /cluster/work/rsl/languo/generative_gaussian_splatting/submodules/WorldStereo
 
 #/cluster/home/languo/3dv-venv-gof/bin/python3 /cluster/home/languo/gaussian-opacity-fields/scripts/run_nerf_synthetic.py
-torchrun run_camera_control.py --model_type worldstereo-memory-dmd --input_path /cluster/work/rsl/languo/ --scene_name custom-satellite --output_path outputs --seed 1024 --sequential_cpu_offload --bypass-depth-and-initial-frame
+torchrun run_camera_control.py --model_type worldstereo-memory-dmd --input_path /cluster/work/rsl/languo/dataset --scene_name cab_custom_traj --output_path outputs --seed 1024 --sequential_cpu_offload --bypass-depth-and-initial-frame
 # torchrun run_camera_control.py --model_type worldstereo-camera --input_path /cluster/work/rsl/languo/eth_satellite/images --output_path outputs --seed 1024

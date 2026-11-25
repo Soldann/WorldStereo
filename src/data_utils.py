@@ -67,11 +67,13 @@ def sort_trajs(scene_path):
 
 
 def recon_sort_trajs(scene_path):
-    # Generation order: eloop --> up --> right --> left
-    total_list = [f"{scene_path}/traj_eloop/render.mp4",
-                  f"{scene_path}/traj_up/render.mp4",
-                  f"{scene_path}/traj_right/render.mp4",
-                  f"{scene_path}/traj_left/render.mp4"]
+    # # Generation order: eloop --> up --> right --> left
+    # total_list = [f"{scene_path}/traj_eloop/render.mp4",
+    #               f"{scene_path}/traj_up/render.mp4",
+    #               f"{scene_path}/traj_right/render.mp4",
+    #               f"{scene_path}/traj_left/render.mp4"]
+
+    total_list = glob(os.path.join(scene_path, "**", "render.mp4"), recursive=True)
 
     return total_list
 
@@ -103,7 +105,7 @@ def rename_hyphen_to_underscore(path_list):
     return new_path_list
 
 
-def load_mutli_traj_dataset(cfg, input_path, output_path, view_id, traj_id, device, ref_index=None, model_type=None, task_type="panorama"):
+def load_mutli_traj_dataset(cfg, input_path, output_path, view_id, traj_id, device, ref_index=None, model_type=None, task_type="panorama", pipeline_step=0, bypass_depth_and_initial_frame=False):
     if view_id.startswith("reconstruct_") and traj_id == "traj1":  # iterative traj
         pil_image = get_last_video_frame(f"{output_path}/{view_id}/traj0/{model_type}_result.mp4")
         pil_image = Image.fromarray(pil_image)
@@ -123,13 +125,14 @@ def load_mutli_traj_dataset(cfg, input_path, output_path, view_id, traj_id, devi
     render_frames = load_video(f"{input_path}/{view_id}/{traj_id}/render.mp4")
     render_video = torch.stack([transforms.ToTensor()(frame) for frame in render_frames], dim=0) * 2 - 1.0  # [f,c,h,w]
     render_video = F.interpolate(render_video, size=(height, width), mode='bicubic')[None]
-    # replace the first frame with the high-quality reference image
-    render_video[0, 0] = image
+    if not bypass_depth_and_initial_frame:
+        # replace the first frame with the high-quality reference image
+        render_video[0, 0] = image
     render_video = torch.clip(render_video, -1, 1)  # [-1~1], [1,f,c,h,w]
     render_mask_frames = load_video(f"{input_path}/{view_id}/{traj_id}/render_mask.mp4")
     render_mask = torch.stack([transforms.ToTensor()(frame) for frame in render_mask_frames], dim=0)[:, 0:1]  # [f,1,h,w]
     render_mask = F.interpolate(render_mask, size=(height, width), mode='nearest')[None]  # [0,1],[1,f,1,h,w]
-    if view_id.startswith("reconstruct_") and traj_id == "traj1":  # iterative traj
+    if view_id.startswith("reconstruct_") and traj_id == "traj1" and not bypass_depth_and_initial_frame:  # iterative traj
         render_mask[0, 0] = 0
     render_video = einops.rearrange(render_video, "b f c h w -> b c f h w")
     render_mask = einops.rearrange(render_mask, "b f c h w -> b c f h w")
