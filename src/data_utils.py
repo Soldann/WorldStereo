@@ -357,7 +357,7 @@ def load_single_view_data(cfg, input_path, output_path, model_type, depth_model,
 
     return meta_info, pipeline_step
 
-def test_pcd_render(cfg, input_path, output_path, model_type, depth_model, device, sp_size=1, sp_rank=0, pipeline_step=0, bypass_depth_and_initial_frame=False):
+def test_pcd_render(cfg, input_path, output_path, model_type, depth_model, device, sp_size=1, sp_rank=0, pipeline_step=0, camera_path=None, bypass_depth_and_initial_frame=False):
     image_path = glob(f"{input_path}/*.png") + glob(f"{input_path}/*.jpg") + glob(f"{input_path}/*.jpeg")
     if len(image_path) == 0:
         raise FileNotFoundError(f"No image file found in {input_path}")
@@ -371,13 +371,14 @@ def test_pcd_render(cfg, input_path, output_path, model_type, depth_model, devic
     image = transforms.ToTensor()(pil_image) * 2 - 1
 
     # load camera
-    camera_path = next(
-        (f"{input_path}/{name}" for name in ("camera.json", "cameras.json")
-         if os.path.isfile(f"{input_path}/{name}")),
-        None,
-    )
     if camera_path is None:
-        raise FileNotFoundError(f"No camera.json or cameras.json found in {input_path}")
+        camera_path = next(
+            (f"{input_path}/{name}" for name in ("camera.json", "cameras.json")
+            if os.path.isfile(f"{input_path}/{name}")),
+            None,
+        )
+        if camera_path is None:
+            raise FileNotFoundError(f"No camera.json or cameras.json found in {input_path}")
     cam_info = json.load(open(camera_path))
     extrinsics = cam_info["extrinsic"] if "extrinsic" in cam_info else cam_info["extrinsics"]
     intrinsics_data = cam_info["intrinsic"] if "intrinsic" in cam_info else cam_info["intrinsics"]
@@ -394,8 +395,9 @@ def test_pcd_render(cfg, input_path, output_path, model_type, depth_model, devic
     intrinsics[:, 0, :] = intrinsics[:, 0, :] / origin_w * width
     intrinsics[:, 1, :] = intrinsics[:, 1, :] / origin_h * height
 
-    pipeline_step += 1
-    wandb.log({"pipeline_step": pipeline_step, "pipeline_stage": "cameras_loaded"})
+    if pipeline_step is not None:
+        pipeline_step += 1
+        wandb.log({"pipeline_step": pipeline_step, "pipeline_stage": "cameras_loaded"})
 
     # load conditions
     # predict depth via moge
@@ -417,8 +419,9 @@ def test_pcd_render(cfg, input_path, output_path, model_type, depth_model, devic
                                                       render_radius=0.008, points_per_pixel=20,
                                                       slice_size=4, local_rank=sp_rank, replace_first_frame=(False if bypass_depth_and_initial_frame else True))
 
-    pipeline_step += 1
-    wandb.log({"pipeline_step": pipeline_step, "pipeline_stage": "depth_computed"})
+    if pipeline_step is not None:
+        pipeline_step += 1
+        wandb.log({"pipeline_step": pipeline_step, "pipeline_stage": "depth_computed"})
     render_video = []
     mask_video = []
     pcd_renders = pcd_renders.to(torch.float32)
