@@ -16,9 +16,11 @@ from pytorch3d.structures import Pointclouds
 import torch.distributed as dist
 import numpy as np
 import torchvision.transforms as transforms
-from src.general_utils import split_n_into_d_parts
+from src.general_utils import split_n_into_d_parts, rank0_log
 from src.sp_utils.parallel_states import get_parallel_state
+import cv2
 
+arrow_artist = None
 
 def points_padding(points):
     padding = torch.ones_like(points)[..., 0:1]
@@ -63,7 +65,7 @@ class PointsZbufRenderer(PointsRenderer):
         # permute so image comes at the end
         images = images.permute(0, 2, 3, 1)
 
-        return images, fragments.zbuf
+        return images, fragments.zbuf, fragments.idx
 
 
 @contextlib.contextmanager
@@ -83,7 +85,7 @@ def suppress_stdout_stderr():
 
 
 def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 0, 0],
-                    render_radius=0.008, points_per_pixel=8, return_depth=False):
+                    render_radius=0.008, points_per_pixel=8, return_depth=False, debug_depth_visualization=False):
     """
     only support batchsize=1
     :param K: [F,3,3]
@@ -131,7 +133,7 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
     )
 
     with suppress_stdout_stderr():
-        render_rgbs, zbuf = renderer(point_cloud)  # rgb:[f,h,w,3]
+        render_rgbs, zbuf, idx = renderer(point_cloud)  # rgb:[f,h,w,3]
 
     if not return_depth:
         render_masks = (zbuf[..., 0:1] == -1).float()  # [f,h,w,1]
@@ -141,7 +143,152 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
         return render_rgbs, render_masks
     else:
         render_depth = einops.rearrange(zbuf, "f h w c -> f c h w")  # [f,1,h,w]
-        return render_rgbs, render_depth
+
+        # Compute ground correspondences
+        num_frames = len(point_cloud)
+
+        point_ids = idx[..., 0]          # [F,H,W]
+        valid = point_ids >= 0
+
+        print("Getting points")
+        pts = point_cloud.points_packed()
+
+        # pixel -> point correspondences
+        f, v, u = torch.where(valid)
+
+        visible_pts = pts[point_ids[valid]]  # [N,3]
+        y_ground = visible_pts[:, 1].min()
+
+        ground_points = visible_pts.clone()
+        ground_points[:, 1] = y_ground
+
+        print("Projecting points")
+        # project with the camera that generated each pixel
+        ground_screen = cameras[f].transform_points_screen(
+            ground_points[:, None, :],
+            image_size=(h, w),
+        ).squeeze(1)                      # [N,3]
+
+        uv = torch.stack([u, v], dim=1).float()     # [N,2]
+        guv = ground_screen[:, :2]                  # [N,2]
+
+        print("Sorting depth")
+        depths = render_depth[f, 0, v, u]  # [N]
+        sorted_idx = torch.argsort(depths, descending=True)
+
+        f = f[sorted_idx]
+        uv = uv[sorted_idx]
+        guv = guv[sorted_idx]
+
+        u = uv[:, 0].round().long()
+        v = uv[:, 1].round().long()
+
+        gu = guv[:, 0].round().long()
+        gv = guv[:, 1].round().long()
+
+        masks = np.ones(
+            (num_frames, h, w),
+            dtype=np.uint8
+        )
+
+        visible_points = []
+        print("uv shape:", uv.shape)
+        print("guv shape:", guv.shape)
+        for frame in range(num_frames):
+            print("processing frame", frame)
+            frame_mask = (f == frame)
+            u_frame = u[frame_mask]
+            v_frame = v[frame_mask]
+            gu_frame = gu[frame_mask]
+            gv_frame = gv[frame_mask]
+
+            for i in range(len(u_frame)):
+                cv2.line(
+                    masks[frame],
+                    (u_frame[i].item(), v_frame[i].item()),
+                    (gu_frame[i].item(), gv_frame[i].item()),
+                    color=0,
+                    thickness=1
+                )
+                masks[frame, v_frame[i].item(), u_frame[i].item()] = 1 # Restore visible pixels
+            
+        masks = torch.from_numpy(masks).bool().to(device)
+
+        if debug_depth_visualization:
+            # ------------------------------------------------------------------
+            # visualise a single frame
+            # ------------------------------------------------------------------
+
+            import matplotlib.pyplot as plt
+
+            frame = 0
+
+            mask = (f == frame)
+
+            uv_vis = uv[mask].cpu().numpy()
+            guv_vis = guv[mask].cpu().numpy()
+
+            fig, (ax_rgb, ax_mask) = plt.subplots(
+                1, 2,
+                figsize=(16, 8)
+            )
+            ax_rgb.imshow(render_rgbs[frame].cpu())
+            ax_rgb.set_title("RGB")
+            ax_rgb.axis("off")
+
+
+            ax_mask.imshow(
+                masks[frame].cpu(),
+                cmap="gray",
+                vmin=0,
+                vmax=1,
+            )
+            ax_mask.set_title("Occlusion Mask")
+            ax_mask.axis("off")
+            def onclick(event):
+                global arrow_artist
+
+                if event.xdata is None or event.ydata is None:
+                    return
+
+                click = np.array([event.xdata, event.ydata])
+
+                # Find nearest visible pixel
+                dists = np.sum((uv_vis - click) ** 2, axis=1)
+                idx = np.argmin(dists)
+
+                u, v = uv_vis[idx]
+                gu, gv = guv_vis[idx]
+
+                print(
+                    f"uv=({u:.1f}, {v:.1f}) "
+                    f"-> guv=({gu:.1f}, {gv:.1f})"
+                )
+
+                # remove previous arrow
+                if arrow_artist is not None:
+                    arrow_artist.remove()
+
+                arrow_artist = ax_rgb.arrow(
+                    u,
+                    v,
+                    gu - u,
+                    gv - v,
+                    color="red",
+                    width=1.0,
+                    head_width=10,
+                    length_includes_head=True,
+                )
+
+                fig.canvas.draw_idle()
+
+            fig.canvas.mpl_connect("button_press_event", onclick)
+
+            plt.title(
+                "Click a pixel to display its image→ground correspondence"
+            )
+            plt.show()
+        return render_rgbs, render_depth, masks
 
 
 def multi_gpu_point_rendering(image, Ks, w2cs, render_points, render_colors, image_h, image_w, device, device_num,
@@ -214,6 +361,80 @@ def multi_gpu_point_rendering(image, Ks, w2cs, render_points, render_colors, ima
     ### multi-gpu rendering end ###
 
     return gather_pcd_renders, gather_pcd_mask
+
+def multi_gpu_validation_point_rendering(image, Ks, w2cs, render_points, render_colors, image_h, image_w, device, device_num,
+                              render_radius=0.008, points_per_pixel=20, slice_size=4, local_rank=0, replace_first_frame=True):
+    image_tensor = (transforms.ToTensor()(image) * 2 - 1)[None]
+
+    if type(Ks) != torch.Tensor:
+        Ks_tensor = torch.tensor(Ks).float()
+    else:
+        Ks_tensor = Ks
+
+    if type(w2cs) != torch.Tensor:
+        w2cs_tensor = torch.tensor(w2cs).float()
+    else:
+        w2cs_tensor = w2cs
+
+    ### multi-gpu rendering start ###
+    pcd_renders, depth_renders, depth_masks = [], [], []
+    n_per_gpu_list = split_n_into_d_parts(Ks_tensor.shape[0], device_num)
+    cumsum_gpu_list = np.cumsum(n_per_gpu_list)
+
+    if local_rank == 0:
+        Ks_tensor = Ks_tensor[:cumsum_gpu_list[0]]
+        w2cs_tensor = w2cs_tensor[:cumsum_gpu_list[0]]
+    else:
+        Ks_tensor = Ks_tensor[cumsum_gpu_list[local_rank - 1]:cumsum_gpu_list[local_rank]]
+        w2cs_tensor = w2cs_tensor[cumsum_gpu_list[local_rank - 1]:cumsum_gpu_list[local_rank]]
+
+    gather_pcd_renders_r = [torch.zeros((n_per_gpu_list[j], 1, image_h, image_w), dtype=torch.float32, device=device) for j in range(device_num)]
+    gather_pcd_renders_g = [torch.zeros((n_per_gpu_list[j], 1, image_h, image_w), dtype=torch.float32, device=device) for j in range(device_num)]
+    gather_pcd_renders_b = [torch.zeros((n_per_gpu_list[j], 1, image_h, image_w), dtype=torch.float32, device=device) for j in range(device_num)]
+    gather_depth_renders = [torch.zeros((n_per_gpu_list[j], 1, image_h, image_w), dtype=torch.float32, device=device) for j in range(device_num)]
+    gather_depth_masks = [torch.zeros((n_per_gpu_list[j], 1, image_h, image_w), dtype=torch.float32, device=device) for j in range(device_num)]
+
+    slice_times = w2cs_tensor.shape[0] // slice_size
+    if w2cs_tensor.shape[0] % slice_size != 0:
+        slice_times += 1
+
+    # for si in tqdm(range(slice_times), desc="final rendering..."):
+    for si in range(slice_times):
+        pcd_renders_, depth_renders_, depth_masks_ = point_rendering(K=Ks_tensor[si * slice_size:(si + 1) * slice_size],
+                                                  w2cs=w2cs_tensor[si * slice_size:(si + 1) * slice_size],
+                                                  points=render_points, colors=render_colors,
+                                                  h=image_h, w=image_w, render_radius=render_radius, points_per_pixel=points_per_pixel,
+                                                  device=device, background_color=[0, 0, 0], return_depth=True)
+
+        pcd_renders.append(pcd_renders_)
+        depth_renders.append(depth_renders_)
+        depth_masks.append(depth_masks_)
+
+    pcd_renders = torch.cat(pcd_renders, dim=0).to(torch.float32)  # [f,3,h,w]
+    depth_renders = torch.cat(depth_renders, dim=0).to(torch.float32)  # [f,1,h,w]
+    depth_masks = torch.cat(depth_masks, dim=0).to(torch.float32)  # [f,1,h,w]
+
+    dist.barrier()
+    dist.all_gather(gather_pcd_renders_r, pcd_renders[:, 0:1].contiguous())
+    dist.all_gather(gather_pcd_renders_g, pcd_renders[:, 1:2].contiguous())
+    dist.all_gather(gather_pcd_renders_b, pcd_renders[:, 2:3].contiguous())
+    dist.all_gather(gather_depth_renders, depth_renders)
+    dist.all_gather(gather_depth_masks, depth_masks)
+    dist.barrier()
+
+    gather_pcd_renders_r = torch.cat(gather_pcd_renders_r, dim=0)
+    gather_pcd_renders_g = torch.cat(gather_pcd_renders_g, dim=0)
+    gather_pcd_renders_b = torch.cat(gather_pcd_renders_b, dim=0)
+    gather_pcd_renders = torch.cat([gather_pcd_renders_r, gather_pcd_renders_g, gather_pcd_renders_b], dim=1)
+    gather_depth_renders = torch.cat(gather_depth_renders, dim=0)
+    gather_depth_masks = torch.cat(gather_depth_masks, dim=0)
+
+    # if replace_first_frame:
+    #     gather_pcd_renders[0:1] = image_tensor
+    #     gather_pcd_mask[0:1] = 0
+    ### multi-gpu rendering end ###
+
+    return gather_pcd_renders, gather_depth_renders, gather_depth_masks
 
 
 def depth2pcd(w2c, K, points2d, depth, colors, mask):
