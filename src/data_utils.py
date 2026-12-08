@@ -502,18 +502,24 @@ def compute_validation_pcd_render(cfg, input_path, output_path, model_type, dept
         wandb.log({"pipeline_step": pipeline_step, "pipeline_stage": "depth_computed"})
     render_video = []
     depth_video = []
+    masked_depth_video = []
     mask_video = []
     pcd_renders = pcd_renders.to(torch.float32)
 
     for j in range(pcd_renders.shape[0]):
         img = transforms.ToPILImage()((pcd_renders[j] + 1) / 2)
         render_video.append(img)
-        depth = transforms.ToPILImage()(depth_renders[j])
+        normalized_depth_render = (depth_renders[j] - depth_renders[j].min()) / (depth_renders[j].max() - depth_renders[j].min())
+        depth = transforms.ToPILImage()(normalized_depth_render)
         depth_video.append(depth)
-        mask = transforms.ToPILImage()(depth_masks[j])
+        mask = transforms.ToPILImage()(depth_masks[j]) # invert the mask to match the regular mask
         mask_video.append(mask)
+        masked_depth = transforms.ToPILImage()(normalized_depth_render * (~(depth_masks[j].bool())).float())
+        masked_depth_video.append(masked_depth)
 
     if sp_rank == 0:
+        print(f"Exporting videos to {output_path}")
         export_to_video(render_video, f"{output_path}/render.mp4", fps=16)
         export_to_video(depth_video, f"{output_path}/render_depth.mp4", fps=16)
         export_to_video(mask_video, f"{output_path}/render_depth_mask.mp4", fps=16)
+        export_to_video(masked_depth_video, f"{output_path}/render_masked_depth.mp4", fps=16)

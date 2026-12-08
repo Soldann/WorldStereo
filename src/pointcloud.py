@@ -142,7 +142,11 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
 
         return render_rgbs, render_masks
     else:
-        render_depth = einops.rearrange(zbuf, "f h w c -> f c h w")  # [f,1,h,w]
+        render_rgbs = einops.rearrange(render_rgbs, "f h w c -> f c h w")  # [f,3,h,w]
+        render_masks = (zbuf[..., 0:1] == -1).float()  # [f,h,w,1]
+        render_masks = einops.rearrange(render_masks, "f h w c -> f c h w")  # [f,1,h,w]
+
+        render_depth = einops.rearrange(zbuf[..., 0:1], "f h w c -> f c h w")  # [f,1,h,w]
 
         # Compute ground correspondences
         num_frames = len(point_cloud)
@@ -150,7 +154,6 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
         point_ids = idx[..., 0]          # [F,H,W]
         valid = point_ids >= 0
 
-        print("Getting points")
         pts = point_cloud.points_packed()
 
         # pixel -> point correspondences
@@ -162,17 +165,24 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
         ground_points = visible_pts.clone()
         ground_points[:, 1] = y_ground
 
-        print("Projecting points")
-        # project with the camera that generated each pixel
-        ground_screen = cameras[f].transform_points_screen(
-            ground_points[:, None, :],
-            image_size=(h, w),
-        ).squeeze(1)                      # [N,3]
+        # f is ordered by torch.where, so each frame's points form a contiguous
+        # range. Projecting one frame at a time avoids expanding camera objects
+        # to one camera per visible pixel.
+        frame_counts = torch.bincount(f, minlength=num_frames).tolist()
+        ground_screen = torch.empty_like(ground_points)
+        offset = 0
+        for frame, count in enumerate(frame_counts):
+            end = offset + count
+            if count:
+                ground_screen[offset:end] = cameras[frame].transform_points_screen(
+                    ground_points[offset:end, None, :],
+                    image_size=(h, w),
+                ).squeeze(1)
+            offset = end
 
         uv = torch.stack([u, v], dim=1).float()     # [N,2]
         guv = ground_screen[:, :2]                  # [N,2]
 
-        print("Sorting depth")
         depths = render_depth[f, 0, v, u]  # [N]
         sorted_idx = torch.argsort(depths, descending=True)
 
@@ -186,33 +196,22 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
         gu = guv[:, 0].round().long()
         gv = guv[:, 1].round().long()
 
-        masks = np.ones(
-            (num_frames, h, w),
-            dtype=np.uint8
-        )
-
-        visible_points = []
-        print("uv shape:", uv.shape)
-        print("guv shape:", guv.shape)
+        draw_data = torch.stack((f, u, v, gu, gv), dim=1).to(torch.int32).cpu().numpy()
+        draw_data = draw_data[np.argsort(draw_data[:, 0], kind="stable")]
+        frame_counts = np.bincount(draw_data[:, 0], minlength=num_frames)
+        masks = np.ones((num_frames, h, w), dtype=np.uint8)
+        offset = 0
         for frame in range(num_frames):
-            print("processing frame", frame)
-            frame_mask = (f == frame)
-            u_frame = u[frame_mask]
-            v_frame = v[frame_mask]
-            gu_frame = gu[frame_mask]
-            gv_frame = gv[frame_mask]
+            end = offset + frame_counts[frame]
+            frame_data = draw_data[offset:end, 1:]
+            offset = end
+            for u, v, gu, gv in frame_data:
+                cv2.line(masks[frame], (u, v), (gu, gv), color=0, thickness=1)
+                masks[frame, v, u] = 1
 
-            for i in range(len(u_frame)):
-                cv2.line(
-                    masks[frame],
-                    (u_frame[i].item(), v_frame[i].item()),
-                    (gu_frame[i].item(), gv_frame[i].item()),
-                    color=0,
-                    thickness=1
-                )
-                masks[frame, v_frame[i].item(), u_frame[i].item()] = 1 # Restore visible pixels
-            
-        masks = torch.from_numpy(masks).bool().to(device)
+        masks = torch.from_numpy(masks).unsqueeze(1).bool().to(device)
+        masks = masks & (render_masks == 0)  # [f,1,h,w]
+        masks = ~masks  # [f,1,h,w]
 
         if debug_depth_visualization:
             # ------------------------------------------------------------------
@@ -238,7 +237,7 @@ def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 
 
 
             ax_mask.imshow(
-                masks[frame].cpu(),
+                masks[frame, 0].cpu(),
                 cmap="gray",
                 vmin=0,
                 vmax=1,
