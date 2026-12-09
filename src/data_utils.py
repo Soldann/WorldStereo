@@ -523,3 +523,4 @@ def compute_validation_pcd_render(cfg, input_path, output_path, model_type, dept
         export_to_video(depth_video, f"{output_path}/render_depth.mp4", fps=16)
         export_to_video(mask_video, f"{output_path}/render_depth_mask.mp4", fps=16)
         export_to_video(masked_depth_video, f"{output_path}/render_masked_depth.mp4", fps=16)
+        np.save(f"{output_path}/depth_images.npy", depth_renders.cpu().numpy())

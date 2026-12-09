@@ -997,4 +997,1215 @@ class SimpleMemoryBank:
         with open(f"{self.world_mirror_dir}/name_map.json", "w") as f:
             json.dump(self.name_map, f, indent=2)
 
+import math
+import subprocess
+import cv2
+import einops
+import numpy as np
+import torch
+import torch.distributed as dist
+import trimesh
+import utils3d
+from PIL import Image
+from moge.model.v2 import MoGeModel
+from scipy.spatial import cKDTree
+from scipy.spatial.transform import Rotation as R
+from sklearn.linear_model import RANSACRegressor
+from torchvision import transforms
+from tqdm import tqdm
+
+from .depth_alignment import get_guided_depth_infos_v2, ConstrainedLinearRegression
+from .general_utils import (
+    point_padding,
+    load_16bit_png_depth,
+    save_16bit_png_depth,
+    compute_normal_angles,
+    rank0_log,
+    color_print,
+    sample_align_nframe,
+    colorize_depth
+)
+from .pointcloud import depth2pcd
+
+class PanoramaMemoryBank:
+    def __init__(self, root_path, image_width, image_height, device,
+                 nframe=21, max_reference=8, align_nframe=8,
+                 rank=0, world_size=1,
+                 moge_model=None, sam3_model=None, sam3_processor=None,
+                 camera_selector="dinov2",
+                 results_name=None,
+                 valid_threshold=0.3,
+                 apply_normal=True,
+                 pts_num=2_000_000,
+                 percentile_threshold=20,
+                 kb_anomaly_percentile=90,
+                 pcd_nb_neighbors=10,
+                 pcd_std_ratio=2.0):
+        # loading panorama info
+        self.root_path = root_path
+        self.image_width = image_width
+        self.image_height = image_height
+        self.pcd_nb_neighbors = pcd_nb_neighbors
+        self.pcd_std_ratio = pcd_std_ratio
+        self.scene_type = "outdoor"
+        self.global_pcd = trimesh.load(f"{root_path}/render_results/global_pcd.ply")
+
+        # Voxel-downsample global_pcd to determine the initial voxel_size.
+        global_pcd_points_sampled, global_pcd_colors_sampled, voxel_size = adaptive_voxel_downsample(
+            self.global_pcd.vertices.astype(np.float64),
+            colors=self.global_pcd.colors[:, :3],
+            N_points=pts_num
+        )
+        self.global_pcd_sampled = trimesh.PointCloud(vertices=global_pcd_points_sampled, colors=global_pcd_colors_sampled)
+        self.voxel_size = voxel_size
+        self.sky_pcd_sampled = None
+        if os.path.exists(f"{root_path}/render_results/sky_pcd.ply"):
+            sky_pcd = trimesh.load(f"{root_path}/render_results/sky_pcd.ply")
+            if hasattr(sky_pcd, "vertices") and sky_pcd.vertices.shape[0] > 0:
+                sky_pcd_points_sampled, sky_pcd_colors_sampled = voxel_downsample_fixed(points=sky_pcd.vertices, colors=sky_pcd.colors[:, :3], voxel_size=voxel_size)
+                self.sky_pcd_sampled = trimesh.PointCloud(vertices=sky_pcd_points_sampled, colors=sky_pcd_colors_sampled)
+
+        self.global_normal = None
+        if apply_normal:
+            if os.path.exists(f"{root_path}/render_results/global_normal.npy"):
+                self.global_normal = np.load(f"{root_path}/render_results/global_normal.npy")
+                self.global_normal = torch.from_numpy(self.global_normal).to(dtype=torch.float32)
+            else:
+                rank0_log(f"No global normal found in {root_path}/render_results/global_normal.npy!", "WARNING")
+        ground_mask = (np.array(Image.open(f"{root_path}/render_results/sky_mask.png")) / 255).astype(np.bool_)
+        full_depth = torch.load(f"{root_path}/render_results/full_depth_prediction.pt", weights_only=False, map_location="cpu")
+        self.min_d_ = full_depth["distance"][ground_mask].min().item()
+        self.max_d_ = full_depth["distance"][ground_mask].max().item()
+        self.max_d = self.max_d_ * 1.1
+        self.depth_median = full_depth["distance"][ground_mask].median().item()
+        self.nframe = nframe
+        self.align_nframe = align_nframe  # Frames used for alignment, uniformly sampled.
+        self.valid_threshold = valid_threshold  # Reasonable coverage ratio for guidance depth.
+        self.percentile_threshold = percentile_threshold  # percentile threshold for depth
+        self.kb_anomaly_percentile = kb_anomaly_percentile  # Percentile threshold for abnormal k,b detection; P90 means P90 of max_relative_deviation is the inlier upper bound.
+
+        self.max_reference = max_reference
+        self.camera_selector = CameraSelector(camera_selector, device=device)
+
+        if results_name is None:
+            self.results_path = "generation_bank"
+        else:
+            self.results_path = f"generation_bank_{results_name}"
+
+        # predefine 2d points
+        x = torch.arange(image_width).float()
+        y = torch.arange(image_height).float()
+        points = torch.stack(torch.meshgrid(x, y, indexing='ij'), -1)
+        points = einops.rearrange(points, 'w h c -> (h w) c')
+        self.points = point_padding(points).to(device)
+
+        # build panoramic memory bank
+        memory_bank_path = f"{root_path}/render_results/pano_bank"
+        memory_cameras = json.load(open(f"{memory_bank_path}/cameras.json"))
+
+        # We share the same memory bank. Do not store intermediate results for now; preload them into memory.
+        ref_image_list = glob(f"{memory_bank_path}/images/*.png")
+        ref_image_list = sorted(ref_image_list)
+        ref_depth_list = glob(f"{memory_bank_path}/depths/*.png")
+        ref_depth_list = sorted(ref_depth_list)
+
+        tasks = [(i, d, memory_cameras) for i, d in zip(ref_image_list, ref_depth_list)]
+
+        def _load_item(args):
+            img_p, dep_p, cam_dict = args
+            key = img_p.split('/')[-1].split('.')[0]
+            view_id, traj_id = img_p.split('/')[-4], img_p.split('/')[-3]
+            fname = f"{view_id}/{traj_id}/{key}"
+            return (
+                np.array(cam_dict[key]['extrinsic']),
+                np.array(cam_dict[key]['intrinsic']),
+                Image.open(img_p).convert('RGB'),
+                load_16bit_png_depth(dep_p),
+                fname
+            )
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            # map keeps result order consistent with task order.
+            results = list(tqdm(executor.map(_load_item, tasks), total=len(tasks), desc="Loading memory bank...", disable=rank != 0))
+
+        if results:
+            self.ref_w2cs, self.ref_Ks, self.ref_frames, self.ref_depths, self.fnames = map(list, zip(*results))
+        else:
+            self.ref_w2cs, self.ref_Ks, self.ref_frames, self.ref_depths, self.fnames = [], [], [], [], []
+
+        self.ref_w2cs = torch.from_numpy(np.stack(self.ref_w2cs, axis=0)).to(dtype=torch.float32, device=device)
+        self.ref_Ks = torch.from_numpy(np.stack(self.ref_Ks, axis=0)).to(dtype=torch.float32, device=device)
+        self.mem_size = len(self.ref_frames)
+        self.align_start_index = self.mem_size
+        rank0_log(f"Initialized panorama memory size: {self.mem_size}")
+
+        rank0_log(f"Initializing Moge Model...")
+        if moge_model is None:
+            self.moge_model = MoGeModel.from_pretrained("Ruicheng/moge-2-vitl-normal").to(device)
+        else:
+            self.moge_model = moge_model
+        self.moge_model.eval()
+
+        rank0_log(f"Initializing SAM3 Model...")
+        if sam3_model is None or sam3_processor is None:
+            from transformers import Sam3VideoModel, Sam3VideoProcessor
+            self.sam3_model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=torch.bfloat16)
+            self.sam3_processor = Sam3VideoProcessor.from_pretrained("facebook/sam3")
+        else:
+            self.sam3_model = sam3_model
+            self.sam3_processor = sam3_processor
+
+        self.min_depth = 0.05
+        self.device = device
+        self.rank = rank
+        self.world_size = world_size
+
+    def export_pcd(self, save_path, N_points=2_000_000):
+        """
+        Export point clouds after adaptive voxel downsampling with adaptive_voxel_downsample, then save with trimesh.
+        For indoor scenes, use only aligned_pcd, but supplement pole-adjacent points where xy is near 0 from global_pcd.
+        """
+        if self.rank == 0:
+            full_pcds = []
+            full_colors = []
+            for vname in self.global_points.keys():
+                full_pcds.append(self.global_points[vname]["points"])
+                full_colors.append(self.global_points[vname]["colors"])
+            if len(full_pcds) == 0:
+                full_pcds = np.zeros((1, 3), dtype=np.float32)
+                full_colors = np.zeros((1, 3), dtype=np.uint8)
+            else:
+                full_pcds = np.concatenate(full_pcds, axis=0)
+                full_colors = np.concatenate(full_colors, axis=0)
+
+            aligned_points, aligned_colors = voxel_downsample_fixed(
+                full_pcds, colors=full_colors, voxel_size=self.voxel_size
+            )
+            origin_aligned_num = aligned_points.shape[0]
+
+            if aligned_points.shape[0] > N_points:
+                rdv = np.random.choice(aligned_points.shape[0], N_points, replace=False)
+                aligned_points = aligned_points[rdv]
+                aligned_colors = aligned_colors[rdv]
+
+            aligned_pcd = trimesh.PointCloud(vertices=aligned_points, colors=aligned_colors)
+            aligned_pcd.export(f"{save_path}/aligned_pcd.ply")
+
+            # Process global_pcd: for indoor scenes, keep only point clouds near the poles.
+            global_pcd_vertices = self.global_pcd_sampled.vertices  # [N, 3]
+            global_pcd_colors = self.global_pcd_sampled.colors[:, :3] if self.global_pcd_sampled.colors.shape[1] >= 3 else self.global_pcd_sampled.colors
+
+            if self.scene_type == "indoor":
+                # Compute each point's distance to the origin in the xy plane.
+                xy_dist = np.sqrt(global_pcd_vertices[:, 0] ** 2 + global_pcd_vertices[:, 1] ** 2)
+                # Use Gaussian decay as the sampling probability, with sigma = depth_median / 3.
+                # When xy_dist = depth_median, probability = exp(-9/2) ≈ 0.011, close to 0.
+                sigma = self.depth_median / 3.0
+                sample_prob = np.exp(-0.5 * (xy_dist / sigma) ** 2)
+                # Normalize to a probability distribution.
+                sample_prob = sample_prob / sample_prob.sum()
+                # Sampling count: min(original count, reasonable upper bound), avoiding more samples than total points.
+                n_global = global_pcd_vertices.shape[0]
+                n_sample = min(n_global, max(int(n_global * 0.1), 10000))  # Keep at most 20% of global points.
+                sampled_indices = np.random.choice(n_global, size=n_sample, replace=False, p=sample_prob)
+                global_pcd_export = trimesh.PointCloud(
+                    vertices=global_pcd_vertices[sampled_indices],
+                    colors=global_pcd_colors[sampled_indices]
+                )
+                color_print(f"[Indoor] Global PCD: {n_global} -> {n_sample} points (polar补充, sigma={sigma:.4f}, depth_median={self.depth_median:.4f})", "info")
+            else:
+                global_pcd_export = self.global_pcd_sampled
+
+            global_pcd_export.export(f"{save_path}/global_pcd.ply")
+
+            if self.sky_pcd_sampled is not None:
+                self.sky_pcd_sampled.export(f"{save_path}/sky_pcd.ply")
+
+            # Save point-cloud counts and voxel_size information.
+            pcd_info = {
+                "scene_type": self.scene_type,
+                "global_pcd": {"num": global_pcd_export.vertices.shape[0], "voxel_size": self.voxel_size},
+                "aligned_pcd": {"num_voxel": origin_aligned_num, "num_final": aligned_pcd.vertices.shape[0], "voxel_size": self.voxel_size},
+                "sky_pcd": {"num": 0 if self.sky_pcd_sampled is None else self.sky_pcd_sampled.vertices.shape[0], "voxel_size": self.voxel_size}
+            }
+
+            with open(f"{save_path}/pcd_info.json", "w") as f:
+                json.dump(pcd_info, f)
+
+    def retrieval(self, tar_w2cs_full, tar_Ks_full, view_id=None, traj_id=None):
+        """
+        Return: retrieved_frames, ref_index, ref_index_dict
+        """
+
+        # For certain aerial tracking trajectories, always use part of the previous generation as retrieval results.
+        if ("wonder" in view_id or "target" in view_id) and traj_id > "traj0":
+            shortcut_type = "aerial"
+            shortcut_indices = [i for i, fname in enumerate(self.fnames) if fname.startswith(f"{view_id}/traj0")]
+            rank0_log(f"Using {len(shortcut_indices)} history from {view_id}/traj0 ...")
+            shortcut_indices = shortcut_indices[3::2]
+        elif "view" in view_id and traj_id in ("traj0", "traj1"):
+            shortcut_type = "regular"
+            shortcut_indices = [i for i, fname in enumerate(self.fnames) if fname.startswith(f"{view_id}/traj2")]
+            rank0_log(f"Using {len(shortcut_indices)} history from {view_id}/traj2 ...")
+            if traj_id == "traj0":
+                shortcut_indices = shortcut_indices[3::2]
+            else:
+                shortcut_indices = shortcut_indices[:len(shortcut_indices) // 2][3::2]
+        else:
+            shortcut_type = "none"
+            shortcut_indices = []
+
+        if tar_w2cs_full.shape[0] > self.nframe:
+            tar_w2cs = tar_w2cs_full[0::4]
+            tar_Ks = tar_Ks_full[0::4]
+        else:
+            tar_w2cs = tar_w2cs_full
+            tar_Ks = tar_Ks_full
+
+        # Track ref_index based on best_idx changes
+        retrieval_map = dict()
+        ref_index_dict = collections.defaultdict(dict)
+        retrieved_frames = []
+        retrieved_w2cs = []
+        retrieved_Ks = []
+        ref_w2cs = []
+        retrieved_global_indices = []  # Indices in the global list corresponding to retrieval results.
+
+        for i in range(1, tar_w2cs.shape[0]):
+            if len(shortcut_indices) > 0:
+                if shortcut_type == "aerial" and i not in (4, 8, 12, 16):
+                    shortcut_index = shortcut_indices[int(i / tar_w2cs.shape[0] * len(shortcut_indices))]
+                elif shortcut_type == "regular" and i in (1, 2, 3, 5, 7, 9, 13, 17):
+                    shortcut_index = shortcut_indices[int(i / tar_w2cs.shape[0] * len(shortcut_indices))]
+                else:
+                    shortcut_index = None
+            else:
+                shortcut_index = None
+
+            best_idx, best_score, angle_diff = find_closest_camera_in_view(
+                tar_w2cs[i],
+                self.ref_w2cs,
+                tar_Ks[i],
+                self.ref_Ks,
+                self.image_width,
+                self.image_height,
+                method="fov_overlap",
+                near=0.1,
+                far=max(self.depth_median * 8, 0.15),
+                angle_penalty=True,
+                shortcut_index=shortcut_index,
+            )
+
+            # Track ref_index when best_idx changes from previous frame
+            if best_idx not in retrieval_map:
+                retrieval_map[best_idx] = i - 1  # key: best_idx, value: the frame index in retrieved_frames corresponding to best_idx, recording only the earliest occurrence.
+            ref_index_dict[retrieval_map[best_idx]][i] = {"score": best_score, "angle_diff": angle_diff}  # key: frame index in retrieved_frames, value: target position corresponding to that retrieval frame.
+
+            retrieved_frames.append(np.array(self.ref_frames[best_idx])[None])
+            retrieved_w2cs.append(self.ref_w2cs[best_idx])
+            retrieved_Ks.append(self.ref_Ks[best_idx])
+            retrieved_global_indices.append(best_idx)
+
+        if len(ref_index_dict) > self.max_reference:
+            rank0_log(f"Too many references. {len(ref_index_dict)} > {self.max_reference}")
+            retrieved_w2cs = torch.stack(retrieved_w2cs)
+            retrieved_Ks = torch.stack(retrieved_Ks)
+            indices, _ = self.camera_selector.select(retrieved_w2cs.cpu().numpy(), retrieved_frames, topk=self.max_reference,
+                                                     camera_weight=0.3, image_weight=0.7, quality_bias=0.1)
+            retrieved_w2cs = retrieved_w2cs[indices]
+            retrieved_Ks = retrieved_Ks[indices]
+            retrieved_frames_selected = [retrieved_frames[i] for i in indices]
+            retrieved_frames = []
+            retrieved_global_indices_selected = [retrieved_global_indices[i] for i in indices]
+            retrieved_global_indices = []
+
+            # Reassign retrieval results once.
+            retrieval_map = dict()
+            ref_index_dict = collections.defaultdict(dict)
+
+            for i in range(1, tar_w2cs.shape[0]):
+                best_idx, best_score, angle_diff = find_closest_camera_in_view(
+                    tar_w2cs[i],
+                    retrieved_w2cs,
+                    tar_Ks[i],
+                    retrieved_Ks,
+                    self.image_width,
+                    self.image_height,
+                    method="fov_overlap",
+                    near=0.1,
+                    far=max(self.depth_median * 8, 0.15),
+                    angle_penalty=True
+                )
+
+                # Track ref_index when best_idx changes from previous frame
+                if best_idx not in retrieval_map:
+                    retrieval_map[best_idx] = i - 1  # key: best_idx, value: the frame index in retrieved_frames corresponding to best_idx, recording only the earliest occurrence.
+                ref_index_dict[retrieval_map[best_idx]][i] = {"score": best_score, "angle_diff": angle_diff}  # key: frame index in retrieved_frames, value: target position corresponding to that retrieval frame.
+
+                retrieved_frames.append(np.array(retrieved_frames_selected[best_idx]))
+                ref_w2cs.append(retrieved_w2cs[best_idx])  # Reorder retrieved_w2cs.
+                retrieved_global_indices.append(retrieved_global_indices_selected[best_idx])
+        else:
+            ref_w2cs = retrieved_w2cs  # copy retrieved_w2cs
+
+        # TODO: currently only returns ref_index_list.
+        ref_index_list = list(ref_index_dict.keys())
+
+        retrieved_frames = np.concatenate(retrieved_frames, axis=0)
+        ref_index = torch.tensor(ref_index_list, dtype=torch.long)
+        ref_w2cs = torch.stack(ref_w2cs)[ref_index]
+
+        return retrieved_frames, ref_index, ref_index_dict, ref_w2cs, retrieved_global_indices
+
+    def update_memory(self, gen_frames, tar_w2cs_full, tar_Ks_full, view_id=None, traj_id=None):
+        """
+        Only update memory images in memory, processed by all processes at the same time; no alignment or IO operations.
+        view_path: traj*, points.ply, projected_xy.npy, start_frame.png
+        gen_frames: [PIL.Image] * N
+        """
+        assert tar_w2cs_full.shape[0] == tar_Ks_full.shape[0] == len(gen_frames)
+
+        # Downsample frames that need updates in the memory bank, skipping the first frame.
+        nframe = len(gen_frames)
+        indices = sample_align_nframe(nframe, self.align_nframe)
+        updated_tar_w2cs = tar_w2cs_full[indices]
+        updated_tar_Ks = tar_Ks_full[indices]
+        gen_frames = [gen_frames[idx] for idx in indices]
+
+        # Update memory bank cache.
+        self.ref_w2cs = torch.cat([self.ref_w2cs, updated_tar_w2cs.to(self.device)], dim=0)
+        self.ref_Ks = torch.cat([self.ref_Ks, updated_tar_Ks.to(self.device)], dim=0)
+        self.ref_frames.extend(gen_frames)
+
+        self.ref_depths.extend([None] * len(indices))  # Use None as a placeholder before alignment.
+        for index in indices:
+            self.fnames.append(f"{view_id}/{traj_id}/{str(index).zfill(4)}")
+
+    def apply_worldmirror(self, skip_exist=True):
+        self.world_mirror_dir = f"{self.root_path}/render_results/{self.results_path}/world_mirror_data"
+
+        if not (skip_exist and os.path.exists(f"{self.world_mirror_dir}/cameras.json")):
+            os.makedirs(f"{self.world_mirror_dir}/images", exist_ok=True)
+
+            # Multiprocess assignment: each rank processes its own frames.
+            process_list = np.arange(len(self.fnames))[self.rank::self.world_size]
+
+            # Camera dictionary for this rank.
+            local_camera_dict = {"extrinsics": [], "intrinsics": []}
+            # Collect image-save tasks as (image, save_path).
+            save_tasks = []
+            for gi in process_list:
+                fname = self.fnames[gi]
+                view_id, traj_id, frame_id = fname.split("/")
+                if view_id.startswith("render_results"):
+                    camera_id = f"pano-{frame_id}"
+                else:
+                    camera_id = f"{view_id}-{traj_id}-{frame_id}"
+
+                local_camera_dict["extrinsics"].append({
+                    "camera_id": camera_id,
+                    "matrix": self.ref_w2cs[gi].inverse().cpu().numpy().tolist()
+                })
+                local_camera_dict["intrinsics"].append({
+                    "camera_id": camera_id,
+                    "matrix": self.ref_Ks[gi].cpu().numpy().tolist()
+                })
+                save_tasks.append((self.ref_frames[gi], f"{self.world_mirror_dir}/images/{camera_id}.png"))
+
+            # Use multithreading to speed up image saving.
+            def _save_image(args):
+                img, path = args
+                img.save(path)
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                list(executor.map(_save_image, save_tasks))
+
+            color_print(f"[Rank{self.rank}] Saved {len(save_tasks)} world mirror images.", "info")
+
+            # Synchronize camera_dict across all ranks.
+            all_camera_dicts = [None] * self.world_size
+            dist.all_gather_object(all_camera_dicts, local_camera_dict)
+
+            # Rank 0 merges and saves cameras.json.
+            if self.rank == 0:
+                merged_camera_dict = {"num_cameras": 0, "extrinsics": [], "intrinsics": []}
+                for rank_dict in all_camera_dicts:
+                    if rank_dict is not None:
+                        merged_camera_dict["extrinsics"].extend(rank_dict["extrinsics"])
+                        merged_camera_dict["intrinsics"].extend(rank_dict["intrinsics"])
+                merged_camera_dict["num_cameras"] = len(merged_camera_dict["extrinsics"])
+                with open(f"{self.world_mirror_dir}/cameras.json", "w") as f:
+                    json.dump(merged_camera_dict, f, indent=2)
+                color_print(f"[Rank0] Saved cameras.json with {merged_camera_dict['num_cameras']} cameras.", "info")
+
+            dist.barrier()
+
+        self.name_map = {}
+        merged_camera_dict = json.load(open(f"{self.world_mirror_dir}/cameras.json", "r"))
+        world_mirror_cam_ids = []
+        for cam in merged_camera_dict["extrinsics"]:
+            world_mirror_cam_ids.append(cam["camera_id"])
+        world_mirror_cam_ids.sort()
+        for i in range(len(world_mirror_cam_ids)):
+            camera_id = world_mirror_cam_ids[i]
+            if camera_id.startswith("pano-"):
+                view_id, traj_id, fname_id = "render_results", "pano_bank", camera_id.split("-")[1]
+            else:
+                view_id, traj_id, fname_id = camera_id.split("-")
+            self.name_map[f"{view_id}/{traj_id}/{fname_id}"] = str(i).zfill(4)
+
+        # Rank 0 runs World Mirror inference.
+        torch.cuda.empty_cache()
+        if self.rank == 0:
+            if not (skip_exist and os.path.exists(f"{self.world_mirror_dir}/name_map.json")):
+                wm_cmd = [
+                    "torchrun", f"--nproc_per_node={self.world_size}", "-m", "worldrecon.pipeline",
+                    "--input_path", f"{self.world_mirror_dir}/images",
+                    "--prior_cam_path", f"{self.world_mirror_dir}/cameras.json",
+                    "--strict_output_path", f"{self.world_mirror_dir}/results",
+                    "--target_size", "832",
+                    "--log_time",
+                    "--no_interactive",
+                    "--no_save_gs",
+                    "--no_save_normal",
+                    "--no_save_points",
+                    "--no_sky_mask",
+                    "--no_edge_mask",
+                    "--use_fsdp",
+                    "--enable_bf16",
+                    "--disable_heads", "normal", "points", "gs"
+                ]
+                color_print(f"[Rank0] Running World Mirror inference: {' '.join(wm_cmd)}", "info")
+                result = subprocess.run(wm_cmd, cwd="..")
+
+                if result.returncode != 0:
+                    raise RuntimeError(f"World Mirror inference failed with return code {result.returncode}")
+
+                # save name_map
+                with open(f"{self.world_mirror_dir}/name_map.json", "w") as w:
+                    json.dump(self.name_map, w, indent=2)
+
+                color_print(f"[Rank0] World Mirror inference completed successfully.", "info")
+
+        torch.cuda.empty_cache()
+        dist.barrier()
+
+    def _detect_kb_anomalies(self, global_kb_summary):
+        """
+        Detect abnormal k,b values based on anchor depths.
+        Core idea: instead of directly filtering k and b, evaluate whether each (k, b) pair's mapping effect
+        at several fixed anchor depths, aligned_inv_depth = k * anchor_inv_depth + b, is consistent with
+        the global median. This turns the coupled k,b problem into one-dimensional outlier detection in
+        the effect space.
+
+        Args:
+            global_kb_summary: Globally synchronized {video_name: {local_i: {"k": ..., "b": ..., ...}}} dictionary.
+
+        Returns:
+            inlier_threshold: float, P{kb_anomaly_percentile} threshold of max_relative_deviation.
+            frame_deviations: dict, {(video_name, local_i): max_relative_deviation} maximum relative deviation per frame.
+        """
+        # Build anchors: dense between min_d_ and depth_median * 4, sparse at farther depths.
+        # Do not add anchors beyond max_d_.
+        anchor_far = min(8 * self.depth_median, self.max_d_)
+        anchor_depths_list = [
+            self.min_d_,  # Nearest depth.
+            self.min_d_ + (self.depth_median - self.min_d_) * 0.25,  # Near 1/4.
+            self.min_d_ + (self.depth_median - self.min_d_) * 0.5,  # Near 1/2.
+            self.min_d_ + (self.depth_median - self.min_d_) * 0.75,  # Near 3/4.
+            self.depth_median,  # Median depth.
+        ]
+        # Multiples of median depth, truncated at max_d_.
+        for multiplier in [1.5, 2, 3, 4]:
+            d = self.depth_median * multiplier
+            if d >= self.max_d_:
+                break
+            anchor_depths_list.append(d)
+        # Far anchors: mid-to-far transition and farthest point, added only when not duplicated.
+        mid_far = (anchor_depths_list[-1] + anchor_far) / 2
+        if mid_far < anchor_far and mid_far < self.max_d_:
+            anchor_depths_list.append(mid_far)
+        anchor_depths_list.append(anchor_far)
+        anchor_depths = np.array(anchor_depths_list)
+        anchor_inv_depths = 1.0 / anchor_depths  # Convert to inv_depth space, consistent with RANSAC fitting.
+
+        if self.rank == 0:
+            color_print(f"[Anchor Depths] min_d_={self.min_d_:.4f}, depth_median={self.depth_median:.4f}, "
+                        f"max_d_={self.max_d_:.4f}, anchor_far={anchor_far:.4f}", "info")
+            color_print(f"[Anchor Depths] depths = {anchor_depths.tolist()}", "info")
+            color_print(f"[Anchor InvDepths] inv_depths = {anchor_inv_depths.tolist()}", "info")
+
+        # Collect all globally valid k,b values.
+        all_valid_ks = []
+        all_valid_bs = []
+        all_valid_video_names = []
+        all_valid_frame_ids = []
+        for vname in sorted(global_kb_summary.keys()):
+            for local_i, fdata in global_kb_summary[vname].items():
+                if fdata["k"] is not None:
+                    all_valid_ks.append(fdata["k"])
+                    all_valid_bs.append(fdata["b"])
+                    all_valid_video_names.append(vname)
+                    all_valid_frame_ids.append(local_i)
+
+        all_valid_ks = np.array(all_valid_ks)
+        all_valid_bs = np.array(all_valid_bs)
+        N_valid = len(all_valid_ks)
+
+        if N_valid > 0:
+            # Compute aligned_inv_depth = k * anchor_inv_depth + b for each (k,b) pair at every anchor.
+            # effect_matrix: [N_valid, num_anchors]
+            effect_matrix = all_valid_ks[:, None] * anchor_inv_depths[None, :] + all_valid_bs[:, None]
+
+            # Global median effect.
+            median_effect = np.median(effect_matrix, axis=0)  # [num_anchors]
+
+            # Deviation of each frame from the median at each anchor.
+            deviation = np.abs(effect_matrix - median_effect[None, :])  # [N_valid, num_anchors]
+
+            # Maximum per-frame deviation; a large deviation at any anchor is considered abnormal.
+            max_deviation = deviation.max(axis=1)  # [N_valid]
+
+            # Also compute relative deviation as a percentage of the median effect.
+            relative_deviation = deviation / (np.abs(median_effect[None, :]) + 1e-8)  # [N_valid, num_anchors]
+            max_relative_deviation = relative_deviation.max(axis=1)  # [N_valid]
+
+            # ===== Output statistics for analysis. =====
+            if self.rank == 0:
+                color_print(f"\n{'=' * 80}", "info")
+                color_print(f"[KB Anomaly Detection] 全局统计 (N_valid={N_valid})", "info")
+                color_print(f"{'=' * 80}", "info")
+
+                # Global k,b statistics.
+                color_print(f"[Global k] min={all_valid_ks.min():.6f}, max={all_valid_ks.max():.6f}, "
+                            f"median={np.median(all_valid_ks):.6f}, mean={all_valid_ks.mean():.6f}, "
+                            f"std={all_valid_ks.std():.6f}", "info")
+                color_print(f"[Global b] min={all_valid_bs.min():.6f}, max={all_valid_bs.max():.6f}, "
+                            f"median={np.median(all_valid_bs):.6f}, mean={all_valid_bs.mean():.6f}, "
+                            f"std={all_valid_bs.std():.6f}", "info")
+
+                # Median effect at each anchor, i.e. the "standard" mapping result.
+                color_print(f"\n[Median Effect at Anchors] (aligned_inv_depth = k * anchor_inv_depth + b)", "info")
+                for ai, (ad, aid, me) in enumerate(zip(anchor_depths, anchor_inv_depths, median_effect)):
+                    # The aligned_depth corresponding to the median effect is 1 / median_effect.
+                    aligned_d = 1.0 / me if abs(me) > 1e-8 else float('inf')
+                    color_print(f"  Anchor[{ai}]: depth={ad:.4f} -> inv_depth={aid:.4f} -> median_aligned_inv_depth={me:.6f} (aligned_depth={aligned_d:.4f})", "info")
+
+                # Deviation distribution statistics.
+                color_print(f"\n[Max Absolute Deviation Distribution]", "info")
+                percentiles = [50, 75, 90, 95, 99, 100]
+                pct_values = np.percentile(max_deviation, percentiles)
+                for p, v in zip(percentiles, pct_values):
+                    color_print(f"  P{p}: {v:.6f}", "info")
+
+                color_print(f"\n[Max Relative Deviation Distribution] (相对于中位数效果的百分比)", "info")
+                pct_rel_values = np.percentile(max_relative_deviation, percentiles)
+                for p, v in zip(percentiles, pct_rel_values):
+                    color_print(f"  P{p}: {v:.4%}", "info")
+
+                # Statistics grouped by video.
+                color_print(f"\n[Per-Video Deviation Statistics]", "info")
+                unique_videos = sorted(set(all_valid_video_names))
+                for vname in unique_videos:
+                    vid_mask = np.array([v == vname for v in all_valid_video_names])
+                    vid_max_dev = max_deviation[vid_mask]
+                    vid_max_rel_dev = max_relative_deviation[vid_mask]
+                    vid_ks = all_valid_ks[vid_mask]
+                    vid_bs = all_valid_bs[vid_mask]
+                    color_print(f"  {vname} ({vid_mask.sum()} frames): "
+                                f"k=[{vid_ks.min():.4f},{vid_ks.max():.4f}], "
+                                f"b=[{vid_bs.min():.4f},{vid_bs.max():.4f}], "
+                                f"max_abs_dev=[{vid_max_dev.min():.6f},{vid_max_dev.max():.6f}], "
+                                f"max_rel_dev=[{vid_max_rel_dev.min():.4%},{vid_max_rel_dev.max():.4%}]", "info")
+
+                # Output the top 10 frames with the largest deviations.
+                color_print(f"\n[Top-10 Outlier Candidates] (按 max_absolute_deviation 排序)", "info")
+                top_indices = np.argsort(max_deviation)[::-1][:10]
+                for rank_i, idx in enumerate(top_indices):
+                    color_print(f"  #{rank_i + 1}: video={all_valid_video_names[idx]}, frame_id={all_valid_frame_ids[idx]}, "
+                                f"k={all_valid_ks[idx]:.6f}, b={all_valid_bs[idx]:.6f}, "
+                                f"max_abs_dev={max_deviation[idx]:.6f}, max_rel_dev={max_relative_deviation[idx]:.4%}", "info")
+
+            # Compute the inlier threshold based on kb_anomaly_percentile using relative deviation.
+            inlier_threshold = float(np.percentile(max_relative_deviation, self.kb_anomaly_percentile))
+            if self.rank == 0:
+                color_print(f"[KB Anomaly] Using P{self.kb_anomaly_percentile} as inlier threshold (relative): {inlier_threshold:.4%}", "info")
+                n_inliers = int((max_relative_deviation <= inlier_threshold).sum())
+                n_outliers = N_valid - n_inliers
+                color_print(f"[KB Anomaly] Inliers: {n_inliers}, Outliers: {n_outliers}", "info")
+
+            # Build the per-frame deviation dictionary using relative deviation.
+            frame_deviations = {}
+            for i in range(N_valid):
+                frame_deviations[(all_valid_video_names[i], all_valid_frame_ids[i])] = float(max_relative_deviation[i])
+
+            return inlier_threshold, frame_deviations
+
+        # If there are no valid frames, return an infinite threshold and an empty dictionary.
+        return float('inf'), {}
+
+    def alignment(self, debug_mode=False):
+        # =====================================================================
+        # Phase 1: Build the global video mapping and assign videos to different ranks.
+        # =====================================================================
+        rank0_log(f"Starting alignment of Scene {self.root_path}")
+        video_names = []
+        global_video_indices_map = dict()
+
+        # 1a. Group pano_bank frames into virtual videos by align_nframe.
+        pano_indices = list(range(self.align_start_index))  # All frame indices in pano_bank.
+        n_pano = len(pano_indices)
+        if n_pano > 0:
+            n_splits = max(1, math.ceil(n_pano / self.align_nframe))
+            split_size = math.ceil(n_pano / n_splits)
+            for split_idx in range(n_splits):
+                start = split_idx * split_size
+                end = min(start + split_size, n_pano)
+                group_indices = pano_indices[start:end]
+                video_key = f"pano/split_{split_idx}"
+                video_names.append(video_key)
+                global_video_indices_map[video_key] = group_indices
+
+        # 1b. Process normal video frames after align_start_index.
+        for i, fname in enumerate(self.fnames):
+            if i < self.align_start_index:
+                continue
+            view_id, traj_id, frame_id = fname.split("/")
+            if f"{view_id}/{traj_id}" not in global_video_indices_map:
+                video_names.append(f"{view_id}/{traj_id}")  # Preserve the original ordering of video_names.
+                global_video_indices_map[f"{view_id}/{traj_id}"] = [i]
+            else:
+                global_video_indices_map[f"{view_id}/{traj_id}"].append(i)
+
+        video_names_rank = video_names[self.rank::self.world_size]
+
+        # =====================================================================
+        # Phase 2: Preprocessing -- precompute MoGe depth and SAM3 sky masks by video.
+        #   Cache results in video_align_cache[video_name] to avoid uneven compute latency in the sync loop.
+        # =====================================================================
+        video_align_cache = {}
+        for video_name in video_names_rank:
+            global_indices = global_video_indices_map[video_name]
+            gen_tensor = []
+            gen_frames = []
+            for idx in global_indices:
+                gen_frames.append(self.ref_frames[idx])
+                gen_tensor.append(transforms.ToTensor()(self.ref_frames[idx]))
+            gen_tensor = torch.stack(gen_tensor, dim=0)  # [f,c,h,w] 0~1
+            updated_tar_w2cs = self.ref_w2cs[global_indices]
+            updated_tar_Ks = self.ref_Ks[global_indices]
+            N_align = len(gen_tensor)
+
+            # Set save path.
+            view_id, traj_id = video_name.split("/")
+            save_path = f"{self.root_path}/render_results/{self.results_path}/{view_id}/{traj_id}"
+            os.makedirs(f"{save_path}/depths", exist_ok=True)
+
+            # Estimate monocular depth.
+            mono_depths = []
+            with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=True):
+                for i in range(N_align):
+                    moge_pred = self.moge_model.infer(gen_tensor[i:i + 1])
+                    fname = self.fnames[global_indices[i]]
+                    if os.path.exists(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy"):
+                        depth_wm = np.load(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy")
+                        depth_wm = cv2.resize(depth_wm, (moge_pred['depth'].shape[2], moge_pred['depth'].shape[1]), interpolation=cv2.INTER_NEAREST)
+                        moge_pred['depth'] = torch.from_numpy(depth_wm).unsqueeze(0).to(self.device)
+                    else:
+                        color_print(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]} depth not exist.", "warning")
+                    mono_depths.append(moge_pred)
+
+            # Use SAM3 to remove the sky mask.
+            if self.scene_type == "outdoor":
+                video_frames = []
+                for frame in gen_frames:
+                    video_frames.append(np.array(frame))
+                video_frames = np.stack(video_frames)
+                inference_session = self.sam3_processor.init_video_session(
+                    video=video_frames,
+                    inference_device=self.device,
+                    processing_device="cpu",
+                    video_storage_device="cpu",
+                    dtype=torch.bfloat16,
+                )
+                inference_session = self.sam3_processor.add_text_prompt(
+                    inference_session=inference_session,
+                    text="sky",
+                )
+                outputs_per_frame = {}
+                for model_outputs in self.sam3_model.propagate_in_video_iterator(inference_session=inference_session,
+                                                                                 max_frame_num_to_track=video_frames.shape[0],
+                                                                                 show_progress_bar=False):
+                    processed_outputs = self.sam3_processor.postprocess_outputs(inference_session, model_outputs)
+                    outputs_per_frame[model_outputs.frame_idx] = processed_outputs
+                for frame_idx, processed_outputs in outputs_per_frame.items():
+                    if processed_outputs['masks'].shape[0] != 0:
+                        mono_depths[frame_idx]["mask"] = (mono_depths[frame_idx]["mask"][0] & ~processed_outputs["masks"][0])[None]
+
+            # Initialize the cache for the current video.
+            video_align_cache[video_name] = {
+                "global_indices": global_indices,
+                "gen_frames": gen_frames,
+                "mono_depths": mono_depths,
+                "updated_tar_w2cs": updated_tar_w2cs,
+                "updated_tar_Ks": updated_tar_Ks,
+                "save_path": save_path,
+                "frames": {},  # local_i -> per-frame alignment results
+            }
+
+            # START alignment!
+            for local_i in range(N_align):
+                gi = global_indices[local_i]
+                fname = self.fnames[gi].split("/")[-1]
+
+                mono_depth_mask = mono_depths[local_i]["mask"][0]
+                mono_depth = mono_depths[local_i]["depth"][0].clone().detach()
+                mono_depth[~mono_depth_mask] = 0
+
+                # Precompute masks that depend only on mono_depth so every branch can store them in the cache.
+                mono_edge_mask = ~torch.from_numpy(utils3d.numpy.depth_edge(mono_depth.cpu().numpy(), rtol=0.05)).to(self.device).bool()
+                depth_filter = torch.median(mono_depth[mono_depth > 0]) * 8
+                far_mask = mono_depth > depth_filter
+
+                if debug_mode:
+                    os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                    gen_frames[local_i].save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-image.png")
+                    mask_ = mono_depths[local_i]["mask"][0].cpu().numpy()
+                    mask_ = Image.fromarray((mask_ * 255).astype(np.uint8))
+                    mask_.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-mask.png")
+
+                # == Global PCD Rendering (obtaining guided_depth) ==
+                first_align_result = "success"
+                guided_depth, guided_depth_mask, guided_normal = None, None, None
+                try:
+                    guided_depth, guided_depth_mask, guided_normal = get_guided_depth_infos_v2(w2c=updated_tar_w2cs[local_i], K=updated_tar_Ks[local_i],
+                                                                                               prev_points3d=self.global_pcd.vertices, prev_normal=self.global_normal,
+                                                                                               height=self.image_height, width=self.image_width, device=self.device)
+                    guided_depth_np = guided_depth.cpu().numpy()
+                    # Compute percentile maps for guided depth and mono depth.
+                    guided_mono_mask = (guided_depth_mask & mono_depth_mask).cpu().numpy()
+                    mono_depth_np = mono_depth.cpu().numpy()
+                    guided_depth_percentile = compute_depth_percentile_map(guided_depth_np, guided_mono_mask)
+                    mono_depth_percentile = compute_depth_percentile_map(mono_depth_np, guided_mono_mask)
+                    percentile_mask = np.abs(guided_depth_percentile - mono_depth_percentile) > self.percentile_threshold
+                    percentile_mask = torch.from_numpy(percentile_mask).bool().to(self.device)
+                    guided_depth_mask = guided_depth_mask & ~percentile_mask
+
+                    if debug_mode:
+                        # Visualize debug outputs.
+                        mono_depth_color = compute_depth_percentile_map(mono_depth_np, mono_depth_mask.cpu().numpy())
+                        mono_normal_vis = mono_depths[local_i]["normal"][0]  # [H, W, 3], value range [-1, 1].
+                        if isinstance(mono_normal_vis, torch.Tensor):
+                            mono_normal_vis = mono_normal_vis.cpu().numpy()
+                        mono_normal_rgb = ((mono_normal_vis + 1.0) / 2.0 * 255.0).clip(0, 255).astype(np.uint8)  # [H, W, 3]
+
+                        # Save visualization results.
+                        os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                        colorize_depth(guided_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-percentile.png")
+                        colorize_depth(mono_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-percentile.png")
+                        colorize_depth(mono_depth_color, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono.png")
+                        Image.fromarray(mono_normal_rgb).save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-normal.png")
+                        colorize_depth(np.abs(guided_depth_percentile - mono_depth_percentile), colormap="turbo", show_colorbar=True, colorbar_label="Percentile Abs Sub",
+                                       save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-abssub.png")
+                        percentile_mask_pil = Image.fromarray(percentile_mask.cpu().numpy().astype(np.uint8) * 255)
+                        percentile_mask_pil.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-mask.png")
+                        colorize_depth(guided_depth_np, save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-depth.png")
+
+                    if guided_depth_mask.float().mean() < self.valid_threshold:
+                        color_print(f"[Alignment Rank{self.rank}] [Frame {view_id}/{traj_id}/{fname}] [Warning] Guidance mask ratio: {guided_depth_mask.float().mean():.4f} <= {self.valid_threshold}", "warning")
+                        first_align_result = "warning"
+                    else:
+                        color_print(f"[Alignment Rank{self.rank}] [Frame {view_id}/{traj_id}/{fname}] [Success] Guidance mask ratio: {guided_depth_mask.float().mean():.4f},"
+                                    f" depth percentile error ratio: {percentile_mask.float().sum() / (guided_mono_mask.sum() + 1e-7):.5f}", "info")
+                except Exception as e:
+                    color_print(f"[Alignment Rank{self.rank}] [Frame {view_id}/{traj_id}/{fname}] [Failed] Error in rendering guidance depth with Exception: {e}...", "error")
+                    first_align_result = "failed"
+
+                if first_align_result in ("warning", "failed"):  # If guidance depth rendering fails, record the failed frame.
+                    video_align_cache[video_name]["frames"][local_i] = {
+                        "gi": gi, "fname": fname, "k": None, "b": None,
+                        "fail_reason": first_align_result,
+                        "mono_depth": mono_depth.cpu(),
+                        "mono_depth_mask": mono_depth_mask.cpu(),
+                        "mono_edge_mask": mono_edge_mask.cpu(),
+                        "far_mask": far_mask.cpu(),
+                        "depth_filter": float(depth_filter.item()),
+                    }
+                    continue
+
+                # normal update mask; depth alignment avoids samples with normal angles greater than 90 degrees.
+                # align normal map to the world coordinate
+                pred_normal_camera = mono_depths[local_i]["normal"][0]  # [h, w, 3]
+                tar_c2w = updated_tar_w2cs[local_i].inverse()
+                pred_normal_world = tar_c2w[:3, :3].to(self.device) @ pred_normal_camera.reshape(-1, 3).T
+                pred_normal_world = pred_normal_world.T[:, :3]
+                if guided_normal is not None:
+                    pred_normal = pred_normal_world.reshape(self.image_height, self.image_width, 3)
+                    normal_angle_diff = compute_normal_angles(guided_normal, pred_normal)
+                    normal_mask = (normal_angle_diff <= 90)
+                else:
+                    normal_mask = torch.ones_like(mono_depth_mask).bool()
+
+                valid_mask = guided_depth_mask & mono_depth_mask & mono_edge_mask & normal_mask
+
+                if debug_mode:
+                    os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                    valid_mask_np = valid_mask.cpu().numpy()
+                    valid_mask_pil = Image.fromarray(valid_mask_np.astype(np.uint8) * 255)
+                    valid_mask_pil.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-valid-mask.png")
+
+                if valid_mask.float().mean() < 0.05:
+                    color_print(f"Rank{self.rank}: Too little overlapping masks are detected for {view_id}/{traj_id}/{fname}. skip...", "error")
+                    video_align_cache[video_name]["frames"][local_i] = {
+                        "gi": gi, "fname": fname, "k": None, "b": None,
+                        "fail_reason": "too_little_overlap",
+                        "mono_depth": mono_depth.cpu(),
+                        "mono_depth_mask": mono_depth_mask.cpu(),
+                        "mono_edge_mask": mono_edge_mask.cpu(),
+                        "far_mask": far_mask.cpu(),
+                        "depth_filter": float(depth_filter.item()),
+                    }
+                    continue
+
+                # Initialize with least squares.
+                ransac = RANSACRegressor(
+                    min_samples=100,
+                    estimator=ConstrainedLinearRegression(min_coef=1e-4, max_bias=[-10.0, 10.0]),
+                    stop_probability=0.995,
+                    random_state=42
+                )
+
+                mono_inv_depth = 1.0 / mono_depth
+                guided_inv_depth = 1.0 / guided_depth
+                near_mask = valid_mask & (mono_depth <= depth_filter)
+                try:
+                    _ = ransac.fit(mono_inv_depth[near_mask].cpu().numpy().reshape(-1, 1), guided_inv_depth[near_mask].cpu().numpy().reshape(-1, 1))
+                except:
+                    color_print(f"[Rank{self.rank}] RANSAC failed for {view_id}/{traj_id}/{fname}, continue...", "error")
+                    video_align_cache[video_name]["frames"][local_i] = {
+                        "gi": gi, "fname": fname, "k": None, "b": None,
+                        "fail_reason": "ransac_failed",
+                        "mono_depth": mono_depth.cpu(),
+                        "mono_depth_mask": mono_depth_mask.cpu(),
+                        "mono_edge_mask": mono_edge_mask.cpu(),
+                        "far_mask": far_mask.cpu(),
+                        "depth_filter": float(depth_filter.item()),
+                    }
+                    continue
+                k = ransac.estimator_.model.coef_[0][0]
+                b = ransac.estimator_.model.intercept_[0]
+
+                # Store the current frame's k,b and masks in video_align_cache.
+                video_align_cache[video_name]["frames"][local_i] = {
+                    "gi": gi,
+                    "fname": fname,
+                    "k": float(k),
+                    "b": float(b),
+                    # The following masks are needed later to generate aligned depth and point clouds.
+                    "mono_depth": mono_depth.cpu(),  # [H, W] Monocular depth.
+                    "mono_depth_mask": mono_depth_mask.cpu(),  # [H, W] Valid monocular-depth mask.
+                    "mono_edge_mask": mono_edge_mask.cpu(),  # [H, W] Edge mask, recalculated later with final k,b.
+                    "far_mask": far_mask.cpu(),  # [H, W] Far-region mask.
+                    "depth_filter": float(depth_filter.item()),  # Depth filtering threshold.
+                }
+
+            n_success = sum(1 for f in video_align_cache[video_name]['frames'].values() if f['k'] is not None)
+            n_failed = sum(1 for f in video_align_cache[video_name]['frames'].values() if f['k'] is None)
+            color_print(f"[Rank{self.rank}] Video {video_name}: {n_success} success, {n_failed} failed, {N_align} total frames.", "info")
+
+        # =====================================================================
+        # Phase 3: Synchronize k,b results in video_align_cache across processes.
+        #   Only synchronize lightweight data (k, b, gi, fname); keep heavy data (mask, depth) local.
+        # =====================================================================
+        # Build lightweight synchronization data containing only k, b, and frame identifiers.
+        local_kb_summary = {}  # video_name -> {local_i: {"gi", "fname", "k", "b"}}
+        for video_name, cache in video_align_cache.items():
+            local_kb_summary[video_name] = {}
+            for local_i, frame_data in cache["frames"].items():
+                local_kb_summary[video_name][local_i] = {
+                    "gi": frame_data["gi"],
+                    "fname": frame_data["fname"],
+                    "k": frame_data["k"],
+                    "b": frame_data["b"],
+                }
+
+        # Synchronize lightweight k,b data across ranks.
+        all_kb_summaries = [None] * self.world_size
+        dist.all_gather_object(all_kb_summaries, local_kb_summary)
+
+        # Merge k,b results from all ranks into a global dictionary.
+        global_kb_summary = {}  # video_name -> {local_i: {"gi", "fname", "k", "b"}}
+        for rank_summary in all_kb_summaries:
+            if rank_summary is not None:
+                for video_name, frames_kb in rank_summary.items():
+                    assert video_name not in global_kb_summary, f"Video {video_name} appears in multiple ranks!"
+                    global_kb_summary[video_name] = frames_kb
+
+        # Print synchronization statistics.
+        total_aligned_frames = sum(len(v) for v in global_kb_summary.values())
+        total_videos = len(global_kb_summary)
+        rank0_log(f"Alignment Phase 3: Synced k,b from {total_videos} videos, {total_aligned_frames} frames across {self.world_size} ranks.")
+
+        if self.rank == 0:
+            for vname in sorted(global_kb_summary.keys()):
+                frames_kb = global_kb_summary[vname]
+                valid_ks = [v["k"] for v in frames_kb.values() if v["k"] is not None]
+                valid_bs = [v["b"] for v in frames_kb.values() if v["b"] is not None]
+                n_failed = sum(1 for v in frames_kb.values() if v["k"] is None)
+                if valid_ks:
+                    color_print(f"  Video {vname}: {len(valid_ks)} success, {n_failed} failed, "
+                                f"k=[{min(valid_ks):.4f}, {max(valid_ks):.4f}], "
+                                f"b=[{min(valid_bs):.4f}, {max(valid_bs):.4f}]", "info")
+                else:
+                    color_print(f"  Video {vname}: 0 success, {n_failed} failed (all frames failed)", "error")
+
+        dist.barrier()
+
+        # =====================================================================
+        # Phase 4: Detect abnormal k,b values based on anchor depths.
+        # =====================================================================
+        inlier_threshold, frame_deviations = self._detect_kb_anomalies(global_kb_summary)
+
+        dist.barrier()
+
+        # =====================================================================
+        # Phase 5: Classify each frame on this rank as inlier/outlier and determine the final k,b.
+        #   - inlier: directly use its own k,b
+        #   - outlier / originally failed frame: reuse k,b from the nearest inlier frame in the same video
+        #   - if no frames in the same video are inliers, abandon that video
+        # =====================================================================
+        abandoned_videos = []  # Record abandoned videos where all frames are outliers or failed.
+
+        for video_name, cache in video_align_cache.items():
+            frames = cache["frames"]
+            if not frames:
+                abandoned_videos.append((video_name, "no_frames"))
+                continue
+
+            # Sort by local_i to keep frame order consistent.
+            sorted_local_is = sorted(frames.keys())
+
+            # Determine whether each frame is an inlier.
+            # Inlier condition: k is not None and max_relative_deviation <= inlier_threshold.
+            inlier_map = {}  # local_i -> bool
+            for li in sorted_local_is:
+                fdata = frames[li]
+                if fdata["k"] is None:
+                    inlier_map[li] = False
+                else:
+                    dev = frame_deviations.get((video_name, li), float('inf'))
+                    inlier_map[li] = (dev <= inlier_threshold)
+
+            # Collect local_i and k,b for all inlier frames in this video.
+            inlier_frames = [(li, frames[li]["k"], frames[li]["b"]) for li in sorted_local_is if inlier_map[li]]
+
+            if not inlier_frames:
+                # All frames in this video are non-inliers, so abandon it.
+                abandoned_videos.append((video_name, "all_outlier"))
+                color_print(f"[Rank{self.rank}] Video {video_name}: ALL frames are outlier/failed, abandoning.", "error")
+                continue
+
+            inlier_local_is = np.array([x[0] for x in inlier_frames])
+
+            # Determine the final k,b to use for each frame.
+            n_self = 0  # Number of frames using their own k,b.
+            n_borrowed = 0  # Number of frames borrowing nearby inlier k,b.
+            for li in sorted_local_is:
+                fdata = frames[li]
+                # Inliers use their own k,b.
+                if inlier_map[li]:
+                    # Inliers use their own k,b.
+                    fdata["final_k"] = fdata["k"]
+                    fdata["final_b"] = fdata["b"]
+                    fdata["kb_source"] = "self"
+                    n_self += 1
+                else:
+                    # For an outlier or failed frame, find the nearest inlier frame in the same video.
+                    distances = np.abs(inlier_local_is - li)
+                    nearest_idx = np.argmin(distances)
+                    nearest_li, nearest_k, nearest_b = inlier_frames[nearest_idx]
+                    fdata["final_k"] = nearest_k
+                    fdata["final_b"] = nearest_b
+                    fdata["kb_source"] = f"borrowed_from_{nearest_li}"
+                    n_borrowed += 1
+
+            # color_print(f"[Rank{self.rank}] Video {video_name}: {n_self} inlier (self k,b), "
+            #             f"{n_borrowed} outlier/failed (borrowed k,b), "
+            #             f"{len(inlier_frames)} inlier frames available.", "info")
+
+        # Synchronize the list of abandoned videos across ranks and report the aggregate.
+        all_abandoned = [None] * self.world_size
+        dist.all_gather_object(all_abandoned, abandoned_videos)
+        global_abandoned = []
+        for rank_abandoned in all_abandoned:
+            if rank_abandoned:
+                global_abandoned.extend(rank_abandoned)
+
+        if self.rank == 0 and global_abandoned:
+            color_print(f"\n{'=' * 80}", "error")
+            color_print(f"[CRITICAL] Total {len(global_abandoned)} videos abandoned due to severe alignment issues:", "error")
+            for vname, reason in global_abandoned:
+                color_print(f"  {vname}: {reason}", "error")
+            color_print(f"{'=' * 80}\n", "error")
+
+        dist.barrier()
+
+        # =====================================================================
+        # Phase 6: Generate aligned depth, update_mask, and point clouds with final_k and final_b.
+        # =====================================================================
+        abandoned_video_names = set(vname for vname, _ in abandoned_videos)
+        video_aligned_data = {}  # video_name -> {"points": np.ndarray, "colors": np.ndarray}
+        video_camera_dicts = {}  # video_name -> {fname: {"intrinsic": ..., "extrinsic": ...}}
+
+        eps = 1e-6
+        for video_name, cache in video_align_cache.items():
+            if video_name in abandoned_video_names:
+                color_print(f"[Rank{self.rank}] Skipping abandoned video {video_name}.", "warning")
+                continue
+
+            frames = cache["frames"]
+            gen_frames = cache["gen_frames"]
+            updated_tar_w2cs = cache["updated_tar_w2cs"]
+            updated_tar_Ks = cache["updated_tar_Ks"]
+            save_path = cache["save_path"]
+
+            video_aligned_data[video_name] = {"points": None, "colors": None}
+            video_camera_dicts[video_name] = {}
+
+            sorted_local_is = sorted(frames.keys())
+            for local_i in sorted_local_is:
+                fdata = frames[local_i]
+                gi = fdata["gi"]
+                fname = fdata["fname"]
+                final_k = fdata.get("final_k")
+                final_b = fdata.get("final_b")
+
+                if final_k is None or final_b is None:
+                    # This should not happen because abandoned videos were skipped; keep this as a safeguard.
+                    color_print(f"[Rank{self.rank}] Frame {video_name}/{fname}: no final_k/b, skipping.", "warning")
+                    continue
+
+                # Restore mono_depth and masks from the cache, moving CPU tensors to GPU.
+                mono_depth = fdata["mono_depth"].to(self.device)  # [H, W]
+                mono_depth_mask = fdata["mono_depth_mask"].to(self.device)  # [H, W]
+                mono_edge_mask = fdata["mono_edge_mask"].to(self.device)  # [H, W]
+                far_mask = fdata["far_mask"].to(self.device)  # [H, W]
+
+                # Compute aligned_depth with final_k and final_b.
+                aligned_depth = 1.0 / torch.clamp_min((1.0 / torch.clamp_min(mono_depth, eps)) * final_k + final_b, eps)
+
+                # Compute aligned_edge_mask and final_mask.
+                aligned_edge_mask = ~torch.from_numpy(utils3d.numpy.depth_edge(aligned_depth.cpu().numpy(), rtol=0.1)).to(self.device).bool()
+                combined_edge_mask = mono_edge_mask & aligned_edge_mask & mono_depth_mask
+                final_mask = (aligned_depth >= self.min_depth) & combined_edge_mask & (aligned_depth <= self.max_d)
+                aligned_depth[~final_mask] = 0
+
+                if final_mask.float().sum() < 10:
+                    color_print(f"[Rank{self.rank}] Too few valid points for {video_name}/{fname} after alignment, skipping.", "warning")
+                    continue
+
+                # Save aligned depth.
+                save_16bit_png_depth(aligned_depth.cpu().numpy(), f"{save_path}/depths/{fname}.png")
+
+                # Compute update_mask and point cloud.
+                update_mask = mono_depth_mask & ~far_mask
+                update_mask = final_mask & update_mask
+
+                # Update ref_depths.
+                aligned_depth_for_ref = aligned_depth.clone()
+                aligned_depth_for_ref[~update_mask] = 0
+                self.ref_depths[gi] = aligned_depth_for_ref.cpu().numpy()
+
+                # Generate point cloud.
+                rgb_colors = torch.from_numpy(np.array(gen_frames[local_i]).reshape(-1, 3)).to(self.device, dtype=torch.float32)
+                update_points3d, update_rgb = depth2pcd(
+                    updated_tar_w2cs[local_i], updated_tar_Ks[local_i],
+                    self.points.clone(), aligned_depth, rgb_colors, update_mask
+                )
+                update_points3d = update_points3d.cpu().numpy()
+                update_rgb = update_rgb.cpu().numpy().astype(np.uint8)
+
+                # Aggregate at video level.
+                if video_aligned_data[video_name]["points"] is None:
+                    video_aligned_data[video_name]["points"] = update_points3d
+                    video_aligned_data[video_name]["colors"] = update_rgb
+                else:
+                    video_aligned_data[video_name]["points"] = np.concatenate([video_aligned_data[video_name]["points"], update_points3d], axis=0)
+                    video_aligned_data[video_name]["colors"] = np.concatenate([video_aligned_data[video_name]["colors"], update_rgb], axis=0)
+
+                # Record camera information by directly referencing global ref_Ks/ref_w2cs to avoid redundant storage.
+                video_camera_dicts[video_name][fname] = {
+                    "intrinsic": self.ref_Ks[gi].cpu().numpy().tolist(),
+                    "extrinsic": self.ref_w2cs[gi].cpu().numpy().tolist()
+                }
+
+            n_aligned = len(video_camera_dicts.get(video_name, {}))
+            color_print(f"[Rank{self.rank}] Video {video_name}: {n_aligned} frames aligned with depth & pointcloud.", "info")
+
+        # =====================================================================
+        # Phase 6.5: Filter outlier points after video-level aggregation with Statistical Outlier Removal.
+        # =====================================================================
+        for video_name, vdata in video_aligned_data.items():
+            if vdata["points"] is None or vdata["points"].shape[0] == 0:
+                continue
+            n_before = vdata["points"].shape[0]
+            filtered_points, filtered_colors, _ = statistical_outlier_removal(
+                vdata["points"], vdata["colors"],
+                nb_neighbors=self.pcd_nb_neighbors, std_ratio=self.pcd_std_ratio
+            )
+            n_after = filtered_points.shape[0]
+            n_removed = n_before - n_after
+            video_aligned_data[video_name]["points"] = filtered_points
+            video_aligned_data[video_name]["colors"] = filtered_colors
+            if n_removed > 0:
+                color_print(
+                    f"[Rank{self.rank}] SOR filter {video_name}: {n_before} -> {n_after} points "
+                    f"(removed {n_removed}, {n_removed / n_before * 100:.1f}%)",
+                    "info"
+                )
+
+        # =====================================================================
+        # Phase 7: Save cameras.json and synchronize point-cloud data across ranks.
+        # =====================================================================
+        for video_name, cam_dict in video_camera_dicts.items():
+            if len(cam_dict) == 0:
+                continue
+            vid_save_path = video_align_cache[video_name]["save_path"]
+            with open(f"{vid_save_path}/cameras.json", "w") as f:
+                json.dump(cam_dict, f, indent=2)
+
+        # Synchronize video_aligned_data across ranks.
+        all_video_aligned_data_list = [None] * self.world_size
+        dist.all_gather_object(all_video_aligned_data_list, video_aligned_data)
+
+        # Merge: different ranks process different videos, so update directly.
+        self.global_points = {}
+        for rank_data in all_video_aligned_data_list:
+            if rank_data is not None:
+                for vname, vdata in rank_data.items():
+                    if vdata["points"] is None:
+                        continue
+                    assert vname not in self.global_points, f"Video {vname} appears in multiple ranks!"
+                    self.global_points[vname] = {"points": vdata["points"], "colors": vdata["colors"]}
+
+        if self.rank == 0:
+            total_points = sum(v["points"].shape[0] for v in self.global_points.values())
+            color_print(f"[Phase 7] Global points merged: {len(self.global_points)} videos, {total_points} total points.", "info")
+
+        # Save each video's point cloud in debug mode.
+        if debug_mode:
+            for video_name, data in video_aligned_data.items():
+                if data["points"] is None or data["points"].shape[0] == 0:
+                    continue
+                view_id, traj_id = video_name.split("/")
+                temp_points = data["points"]
+                temp_colors = data["colors"]
+                if temp_points.shape[0] > 500_000:
+                    downsampled_indices = np.random.choice(temp_points.shape[0], 500_000, replace=False)
+                    temp_points = temp_points[downsampled_indices]
+                    temp_colors = temp_colors[downsampled_indices]
+                os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/pointclouds", exist_ok=True)
+                temp_pcd = trimesh.PointCloud(vertices=temp_points, colors=temp_colors)
+                temp_pcd.export(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/pointclouds/{view_id}-{traj_id}-pcd.ply")
+
         dist.barrier()
