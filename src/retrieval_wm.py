@@ -11,6 +11,7 @@ from src.general_utils import (
     rank0_log,
     color_print,
     sample_align_nframe,
+    load_video
 )
 from concurrent.futures import ThreadPoolExecutor
 from typing import Tuple, List, Optional, Literal
@@ -1048,7 +1049,7 @@ class PanoramaMemoryBank:
         self.pcd_nb_neighbors = pcd_nb_neighbors
         self.pcd_std_ratio = pcd_std_ratio
         self.scene_type = "outdoor"
-        self.global_pcd = trimesh.load(f"{root_path}/render_results/global_pcd.ply")
+        self.global_pcd = trimesh.load(f"{root_path}/points.ply")
 
         # Voxel-downsample global_pcd to determine the initial voxel_size.
         global_pcd_points_sampled, global_pcd_colors_sampled, voxel_size = adaptive_voxel_downsample(
@@ -1059,25 +1060,31 @@ class PanoramaMemoryBank:
         self.global_pcd_sampled = trimesh.PointCloud(vertices=global_pcd_points_sampled, colors=global_pcd_colors_sampled)
         self.voxel_size = voxel_size
         self.sky_pcd_sampled = None
-        if os.path.exists(f"{root_path}/render_results/sky_pcd.ply"):
-            sky_pcd = trimesh.load(f"{root_path}/render_results/sky_pcd.ply")
+        if os.path.exists(f"{root_path}/sky_pcd.ply"):
+            sky_pcd = trimesh.load(f"{root_path}/sky_pcd.ply")
             if hasattr(sky_pcd, "vertices") and sky_pcd.vertices.shape[0] > 0:
                 sky_pcd_points_sampled, sky_pcd_colors_sampled = voxel_downsample_fixed(points=sky_pcd.vertices, colors=sky_pcd.colors[:, :3], voxel_size=voxel_size)
                 self.sky_pcd_sampled = trimesh.PointCloud(vertices=sky_pcd_points_sampled, colors=sky_pcd_colors_sampled)
 
         self.global_normal = None
         if apply_normal:
-            if os.path.exists(f"{root_path}/render_results/global_normal.npy"):
-                self.global_normal = np.load(f"{root_path}/render_results/global_normal.npy")
+            if os.path.exists(f"{root_path}/global_normal.npy"):
+                self.global_normal = np.load(f"{root_path}/global_normal.npy")
                 self.global_normal = torch.from_numpy(self.global_normal).to(dtype=torch.float32)
             else:
-                rank0_log(f"No global normal found in {root_path}/render_results/global_normal.npy!", "WARNING")
-        ground_mask = (np.array(Image.open(f"{root_path}/render_results/sky_mask.png")) / 255).astype(np.bool_)
-        full_depth = torch.load(f"{root_path}/render_results/full_depth_prediction.pt", weights_only=False, map_location="cpu")
-        self.min_d_ = full_depth["distance"][ground_mask].min().item()
-        self.max_d_ = full_depth["distance"][ground_mask].max().item()
+                rank0_log(f"No global normal found in {root_path}/global_normal.npy!", "WARNING")
+        # ground_mask = (np.array(Image.open(f"{root_path}/render_results/sky_mask.png")) / 255).astype(np.bool_)
+        # full_depth = torch.load(f"{root_path}/render_results/full_depth_prediction.pt", weights_only=False, map_location="cpu")
+        # self.min_d_ = full_depth["distance"][ground_mask].min().item()
+        # self.max_d_ = full_depth["distance"][ground_mask].max().item()
+        # self.max_d = self.max_d_ * 1.1
+        # self.depth_median = full_depth["distance"][ground_mask].median().item()
+        render_mask_frames = load_video(f"{root_path}/renders/traj_eloop/render_mask.mp4")
+        depth_images = np.load("{root_path}/renders/traj_eloop/depth_images.npy")
+        self.min_d_ = depth_images[0][render_mask_frames[0] == 0].min().item()
+        self.max_d_ = depth_images[0][render_mask_frames[0] == 0].max().item()
         self.max_d = self.max_d_ * 1.1
-        self.depth_median = full_depth["distance"][ground_mask].median().item()
+        self.depth_median = depth_images[0][render_mask_frames[0] == 0].median().item()
         self.nframe = nframe
         self.align_nframe = align_nframe  # Frames used for alignment, uniformly sampled.
         self.valid_threshold = valid_threshold  # Reasonable coverage ratio for guidance depth.
@@ -1100,7 +1107,7 @@ class PanoramaMemoryBank:
         self.points = point_padding(points).to(device)
 
         # build panoramic memory bank
-        memory_bank_path = f"{root_path}/render_results/pano_bank"
+        memory_bank_path = f"{root_path}/pano_bank"
         memory_cameras = json.load(open(f"{memory_bank_path}/cameras.json"))
 
         # We share the same memory bank. Do not store intermediate results for now; preload them into memory.
@@ -1381,8 +1388,10 @@ class PanoramaMemoryBank:
         for index in indices:
             self.fnames.append(f"{view_id}/{traj_id}/{str(index).zfill(4)}")
 
-    def apply_worldmirror(self, skip_exist=True):
-        self.world_mirror_dir = f"{self.root_path}/render_results/{self.results_path}/world_mirror_data"
+    def apply_worldmirror(self, output_path, skip_exist=True):
+        # self.world_mirror_dir = f"{self.root_path}/render_results/{self.results_path}/world_mirror_data"
+        self.world_mirror_dir = output_path
+        scene_name = output_path.split('/')[-3]
 
         if not (skip_exist and os.path.exists(f"{self.world_mirror_dir}/cameras.json")):
             os.makedirs(f"{self.world_mirror_dir}/images", exist_ok=True)
@@ -1449,7 +1458,7 @@ class PanoramaMemoryBank:
         for i in range(len(world_mirror_cam_ids)):
             camera_id = world_mirror_cam_ids[i]
             if camera_id.startswith("pano-"):
-                view_id, traj_id, fname_id = "render_results", "pano_bank", camera_id.split("-")[1]
+                view_id, traj_id, fname_id = scene_name, "pano_bank", camera_id.split("-")[1]
             else:
                 view_id, traj_id, fname_id = camera_id.split("-")
             self.name_map[f"{view_id}/{traj_id}/{fname_id}"] = str(i).zfill(4)
@@ -1459,21 +1468,20 @@ class PanoramaMemoryBank:
         if self.rank == 0:
             if not (skip_exist and os.path.exists(f"{self.world_mirror_dir}/name_map.json")):
                 wm_cmd = [
-                    "torchrun", f"--nproc_per_node={self.world_size}", "-m", "worldrecon.pipeline",
+                    "torchrun", f"--nproc_per_node=1", "-m", "worldrecon.pipeline",
                     "--input_path", f"{self.world_mirror_dir}/images",
                     "--prior_cam_path", f"{self.world_mirror_dir}/cameras.json",
                     "--strict_output_path", f"{self.world_mirror_dir}/results",
                     "--target_size", "832",
                     "--log_time",
                     "--no_interactive",
-                    "--no_save_gs",
                     "--no_save_normal",
                     "--no_save_points",
                     "--no_sky_mask",
                     "--no_edge_mask",
                     "--use_fsdp",
                     "--enable_bf16",
-                    "--disable_heads", "normal", "points", "gs"
+                    "--disable_heads", "normal", "points"
                 ]
                 color_print(f"[Rank0] Running World Mirror inference: {' '.join(wm_cmd)}", "info")
                 result = subprocess.run(wm_cmd, cwd="..")
@@ -1698,7 +1706,7 @@ class PanoramaMemoryBank:
 
             # Set save path.
             view_id, traj_id = video_name.split("/")
-            save_path = f"{self.root_path}/render_results/{self.results_path}/{view_id}/{traj_id}"
+            save_path = f"{self.root_path}/{self.results_path}/{view_id}/{traj_id}"
             os.makedirs(f"{save_path}/depths", exist_ok=True)
 
             # Estimate monocular depth.
@@ -1768,11 +1776,11 @@ class PanoramaMemoryBank:
                 far_mask = mono_depth > depth_filter
 
                 if debug_mode:
-                    os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
-                    gen_frames[local_i].save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-image.png")
+                    os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                    gen_frames[local_i].save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-image.png")
                     mask_ = mono_depths[local_i]["mask"][0].cpu().numpy()
                     mask_ = Image.fromarray((mask_ * 255).astype(np.uint8))
-                    mask_.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-mask.png")
+                    mask_.save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-mask.png")
 
                 # == Global PCD Rendering (obtaining guided_depth) ==
                 first_align_result = "success"
@@ -1800,16 +1808,16 @@ class PanoramaMemoryBank:
                         mono_normal_rgb = ((mono_normal_vis + 1.0) / 2.0 * 255.0).clip(0, 255).astype(np.uint8)  # [H, W, 3]
 
                         # Save visualization results.
-                        os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
-                        colorize_depth(guided_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-percentile.png")
-                        colorize_depth(mono_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-percentile.png")
-                        colorize_depth(mono_depth_color, colormap="turbo", save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono.png")
-                        Image.fromarray(mono_normal_rgb).save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-normal.png")
+                        os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                        colorize_depth(guided_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-percentile.png")
+                        colorize_depth(mono_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-percentile.png")
+                        colorize_depth(mono_depth_color, colormap="turbo", save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono.png")
+                        Image.fromarray(mono_normal_rgb).save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-normal.png")
                         colorize_depth(np.abs(guided_depth_percentile - mono_depth_percentile), colormap="turbo", show_colorbar=True, colorbar_label="Percentile Abs Sub",
-                                       save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-abssub.png")
+                                       save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-abssub.png")
                         percentile_mask_pil = Image.fromarray(percentile_mask.cpu().numpy().astype(np.uint8) * 255)
-                        percentile_mask_pil.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-mask.png")
-                        colorize_depth(guided_depth_np, save_path=f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-depth.png")
+                        percentile_mask_pil.save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-percentile-mask.png")
+                        colorize_depth(guided_depth_np, save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-depth.png")
 
                     if guided_depth_mask.float().mean() < self.valid_threshold:
                         color_print(f"[Alignment Rank{self.rank}] [Frame {view_id}/{traj_id}/{fname}] [Warning] Guidance mask ratio: {guided_depth_mask.float().mean():.4f} <= {self.valid_threshold}", "warning")
@@ -1849,10 +1857,10 @@ class PanoramaMemoryBank:
                 valid_mask = guided_depth_mask & mono_depth_mask & mono_edge_mask & normal_mask
 
                 if debug_mode:
-                    os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
+                    os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
                     valid_mask_np = valid_mask.cpu().numpy()
                     valid_mask_pil = Image.fromarray(valid_mask_np.astype(np.uint8) * 255)
-                    valid_mask_pil.save(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-valid-mask.png")
+                    valid_mask_pil.save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-valid-mask.png")
 
                 if valid_mask.float().mean() < 0.05:
                     color_print(f"Rank{self.rank}: Too little overlapping masks are detected for {view_id}/{traj_id}/{fname}. skip...", "error")
@@ -2204,8 +2212,8 @@ class PanoramaMemoryBank:
                     downsampled_indices = np.random.choice(temp_points.shape[0], 500_000, replace=False)
                     temp_points = temp_points[downsampled_indices]
                     temp_colors = temp_colors[downsampled_indices]
-                os.makedirs(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/pointclouds", exist_ok=True)
+                os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/pointclouds", exist_ok=True)
                 temp_pcd = trimesh.PointCloud(vertices=temp_points, colors=temp_colors)
-                temp_pcd.export(f"{self.root_path}/render_results/{self.results_path}/tmp_debug/pointclouds/{view_id}-{traj_id}-pcd.ply")
+                temp_pcd.export(f"{self.root_path}/{self.results_path}/tmp_debug/pointclouds/{view_id}-{traj_id}-pcd.ply")
 
         dist.barrier()

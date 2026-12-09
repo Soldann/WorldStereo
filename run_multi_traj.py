@@ -119,7 +119,13 @@ if __name__ == '__main__':
         if args.task_type == "panorama":
             width, height = imagesize.get(f"{scene_path}/pano_bank/images/0000.png")
         else:
-            width, height = imagesize.get(f"{scene_path}/image.png")
+            for ext in ["png", "jpg", "jpeg"]:
+                image_path = f"{scene_path}/image.{ext}"
+                if os.path.exists(image_path):
+                    width, height = imagesize.get(image_path)
+                    break
+            else:
+                raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene_path}")
         with torch.no_grad():
             memory_bank = SimpleMemoryBank(cfg=worldstereo.cfg, root_path=scene_path, image_width=width, image_height=height, device=device,
                                            max_reference=8, align_nframe=args.align_nframe, rank=sp_rank, world_size=sp_size)

@@ -3,6 +3,7 @@ import gc
 import json
 import os
 from glob import glob
+from pathlib import Path
 
 import imagesize
 import numpy as np
@@ -33,6 +34,7 @@ if __name__ == '__main__':
                         help="Model type (e.g., 'worldstereo-memory', 'worldstereo-memory-dmd')")
     parser.add_argument("--target_path", default=None, type=str, help="target path")
     parser.add_argument("--scene_name", type=str, default=None, help="Process only this scene directory below input_path")
+    parser.add_argument("--output_path", type=str, default="outputs", help="Target path for output results")
     parser.add_argument("--align_nframe", default=8, type=int, help="align downsample nframe")
     parser.add_argument("--max_reference", default=8, type=int, help="max reference number")
     parser.add_argument("--downsampled_pts", default=2_000_000, type=int, help="Downsampled points number")
@@ -130,19 +132,28 @@ if __name__ == '__main__':
         for scene in tqdm(scene_list):
             scene_name = os.path.basename(scene)
             rank0_log(f"Processing scene {scene_name}.")
+            output_path = f"{args.output_path}/{scene_name}"
+            if rank == 0:
+                os.makedirs(output_path, exist_ok=True)
             scene_type = "outdoor"
 
             # Generation order: (view*_up-->left-->right)-->wonder0,1,2...-->iter*
             with timer.track("Sorting trajectories"):
-                render_list = sort_trajs(f"{scene}/render_results")
+                render_list = sort_trajs(f"{scene}/renders")
 
             rank0_log(f"Scene {scene.split('/')[-1]}: {len(render_list)} renderings found.")
 
-            if os.path.exists(f"{scene}/render_results/generation_bank_{args.model_type}/aligned_pcd.ply") and args.skip_exist:
+            if os.path.exists(f"{output_path}/generation_bank_{args.model_type}/aligned_pcd.ply") and args.skip_exist:
                 rank0_log(f"Scene {scene.split('/')[-1]}: aligned_pcd.ply exists, skip.")
                 continue
 
-            width, height = imagesize.get(f"{'/'.join(render_list[0].split('/')[:-2])}/start_frame.png")
+            for ext in ["png", "jpg", "jpeg"]:
+                image_path = f"{scene}/image.{ext}"
+                if os.path.exists(image_path):
+                    width, height = imagesize.get(image_path)
+                    break
+            else:
+                raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene}")
             rank0_log("Enable memory control, initializing memory bank.")
             with timer.track("[IO] Memory Bank Initialization"):
                 memory_bank = PanoramaMemoryBank(root_path=scene, image_width=width, image_height=height, device=device, nframe=worldstereo.cfg.nframe,
@@ -155,13 +166,21 @@ if __name__ == '__main__':
                     view_id, traj_id = render_path.split('/')[-3], render_path.split('/')[-2]
                     rank0_log(f"Scene {scene_name}: view: {view_id}, traj: {traj_id}.")
 
-                    target_cameras = json.load(open(f"{scene}/render_results/{view_id}/{traj_id}/camera.json"))
+                    base_dir = Path(scene) / view_id / traj_id
+
+                    camera_file = (
+                        base_dir / "camera.json"
+                        if (base_dir / "camera.json").exists()
+                        else base_dir / "cameras.json"
+                    )
+
+                    target_cameras = json.load(open(camera_file))
                     tar_w2cs = torch.from_numpy(np.array(target_cameras["extrinsic"])).to(dtype=torch.float32, device=device)
                     tar_Ks = torch.from_numpy(np.array(target_cameras["intrinsic"])).to(dtype=torch.float32, device=device)
 
-                    if args.skip_exist and os.path.exists(f"{scene}/render_results/{view_id}/{traj_id}/{args.model_type}_result.mp4"):
+                    if args.skip_exist and  os.path.exists(f"{output_path}/{view_id}/{traj_id}/{args.model_type}_result.mp4"):
                         if memory_bank is not None:  # Only update the memory bank
-                            gen_frames = load_video(f"{scene}/render_results/{view_id}/{traj_id}/{args.model_type}_result.mp4")
+                            gen_frames = load_video(f"{output_path}/{view_id}/{traj_id}/{args.model_type}_result.mp4")
                             memory_bank.update_memory(gen_frames=gen_frames, tar_w2cs_full=tar_w2cs, tar_Ks_full=tar_Ks, view_id=view_id, traj_id=traj_id)
                         continue
 
@@ -171,19 +190,19 @@ if __name__ == '__main__':
                     combined_frames = retrieved_frames / 255
                 if rank == 0:  # Rank 0 saves retrieval results
                     with timer.track("[IO] Save Memory retrieval results"):
-                        os.makedirs(f"{scene}/render_results/{view_id}/{traj_id}/memory_inputs", exist_ok=True)
-                        export_to_video(combined_frames, f"{scene}/render_results/{view_id}/{traj_id}/memory_inputs/{args.model_type}.mp4", fps=16)
+                        os.makedirs(f"{output_path}/{view_id}/{traj_id}/memory_inputs", exist_ok=True)
+                        export_to_video(combined_frames, f"{output_path}/{view_id}/{traj_id}/memory_inputs/{args.model_type}.mp4", fps=16)
                         if ref_index_dict is not None:
-                            with open(f"{scene}/render_results/{view_id}/{traj_id}/memory_inputs/{args.model_type}_ref_index.json", "w") as w:
+                            with open(f"{output_path}/{view_id}/{traj_id}/memory_inputs/{args.model_type}_ref_index.json", "w") as w:
                                 json.dump(ref_index_dict, w, indent=2)
                         if ref_w2cs is not None:
                             ref_w2cs = ref_w2cs.cpu().numpy().tolist()
-                            with open(f"{scene}/render_results/{view_id}/{traj_id}/memory_inputs/{args.model_type}_ref_w2cs.json", "w") as w:
+                            with open(f"{output_path}/{view_id}/{traj_id}/memory_inputs/{args.model_type}_ref_w2cs.json", "w") as w:
                                 json.dump(ref_w2cs, w, indent=2)
 
                 dist.barrier()
                 with timer.track("[IO] Loading meta inputs"):
-                    meta_data = load_mutli_traj_dataset(cfg=worldstereo.cfg, input_path=f"{scene}/render_results", output_path=f"{scene}/render_results",
+                    meta_data = load_mutli_traj_dataset(cfg=worldstereo.cfg, input_path=scene, output_path=output_path,
                                                         view_id=view_id, traj_id=traj_id, device=device, ref_index=ref_index, model_type=args.model_type, task_type="panorama", bypass_depth_and_initial_frame=args.bypass_depth_and_initial_frame)
 
                 # ==== Pipline Inputs ====
@@ -211,19 +230,19 @@ if __name__ == '__main__':
                     with timer.track("[IO] Save Results"):
                         # [f,c,h,w]->[f,h,w,c]
                         output = output.permute(0, 2, 3, 1).cpu().numpy()
-                        export_to_video(output, f"{scene}/render_results/{view_id}/{traj_id}/{args.model_type}_result.mp4", fps=16)
+                        export_to_video(output, f"{output_path}/{view_id}/{traj_id}/{args.model_type}_result.mp4", fps=16)
                 dist.barrier()
 
                 # update memory bank
                 if memory_bank is not None:
                     with timer.track("[IO] Reload results for memory update* (need to be optimized)"):
-                        gen_frames = load_video(f"{scene}/render_results/{view_id}/{traj_id}/{args.model_type}_result.mp4")
+                        gen_frames = load_video(f"{output_path}/{view_id}/{traj_id}/{args.model_type}_result.mp4")
                     memory_bank.update_memory(gen_frames=gen_frames, tar_w2cs_full=tar_w2cs, tar_Ks_full=tar_Ks, view_id=view_id, traj_id=traj_id)
                 dist.barrier()
 
             if memory_bank is not None:
                 with timer.track("Run World Mirror"):
-                    memory_bank.apply_worldmirror(skip_exist=True)
+                    memory_bank.apply_worldmirror(f"{output_path}/world_mirror_data/{args.model_type}", skip_exist=True)
                 dist.barrier()
 
                 with timer.track("Memory bank Alignment"):
@@ -232,7 +251,7 @@ if __name__ == '__main__':
 
                 # memory bank over, export pcd
                 with timer.track("[IO] Save final aligned pointcloud (update memory)"):
-                    memory_bank.export_pcd(f"{memory_bank.root_path}/render_results/generation_bank_{args.model_type}", N_points=args.downsampled_pts)
+                    memory_bank.export_pcd(f"{output_path}/generation_bank_{args.model_type}", N_points=args.downsampled_pts)
                 dist.barrier()
 
             if rank == 0:
