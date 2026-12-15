@@ -1029,7 +1029,7 @@ from .general_utils import (
 from .pointcloud import depth2pcd
 
 class PanoramaMemoryBank:
-    def __init__(self, root_path, image_width, image_height, device,
+    def __init__(self, root_path, image_width, image_height, render_image_width, render_image_height, device,
                  nframe=21, max_reference=8, align_nframe=8,
                  rank=0, world_size=1,
                  moge_model=None, sam3_model=None, sam3_processor=None,
@@ -1041,13 +1041,20 @@ class PanoramaMemoryBank:
                  percentile_threshold=20,
                  kb_anomaly_percentile=90,
                  pcd_nb_neighbors=10,
-                 pcd_std_ratio=2.0):
+                 pcd_std_ratio=2.0,
+                 output_path=None):
         # loading panorama info
         self.root_path = root_path
         self.image_width = image_width
         self.image_height = image_height
+        self.render_image_width = render_image_width
+        self.render_image_height = render_image_height
         self.pcd_nb_neighbors = pcd_nb_neighbors
         self.pcd_std_ratio = pcd_std_ratio
+        if output_path is None:
+            self.output_path = output_path
+        else:
+            self.output_path = self.root_path
         self.scene_type = "outdoor"
         self.global_pcd = trimesh.load(f"{root_path}/points.ply")
 
@@ -1080,11 +1087,12 @@ class PanoramaMemoryBank:
         # self.max_d = self.max_d_ * 1.1
         # self.depth_median = full_depth["distance"][ground_mask].median().item()
         render_mask_frames = load_video(f"{root_path}/renders/traj_eloop/render_mask.mp4")
-        depth_images = np.load("{root_path}/renders/traj_eloop/depth_images.npy")
-        self.min_d_ = depth_images[0][render_mask_frames[0] == 0].min().item()
-        self.max_d_ = depth_images[0][render_mask_frames[0] == 0].max().item()
+        depth_images = np.load(f"{root_path}/renders/traj_eloop/depth_images.npy")
+        render_mask = np.array(render_mask_frames[0])[:, :, 0] == 0
+        self.min_d_ = depth_images[0, 0][render_mask].min().item()
+        self.max_d_ = depth_images[0, 0][render_mask].max().item()
         self.max_d = self.max_d_ * 1.1
-        self.depth_median = depth_images[0][render_mask_frames[0] == 0].median().item()
+        self.depth_median = np.median(depth_images[0, 0][render_mask])
         self.nframe = nframe
         self.align_nframe = align_nframe  # Frames used for alignment, uniformly sampled.
         self.valid_threshold = valid_threshold  # Reasonable coverage ratio for guidance depth.
@@ -1100,48 +1108,111 @@ class PanoramaMemoryBank:
             self.results_path = f"generation_bank_{results_name}"
 
         # predefine 2d points
-        x = torch.arange(image_width).float()
-        y = torch.arange(image_height).float()
+        x = torch.arange(render_image_width).float()
+        y = torch.arange(render_image_height).float()
         points = torch.stack(torch.meshgrid(x, y, indexing='ij'), -1)
         points = einops.rearrange(points, 'w h c -> (h w) c')
         self.points = point_padding(points).to(device)
 
         # build panoramic memory bank
         memory_bank_path = f"{root_path}/pano_bank"
-        memory_cameras = json.load(open(f"{memory_bank_path}/cameras.json"))
+        for filename in ["cameras.json", "camera.json"]:
+            if os.path.exists(f"{memory_bank_path}/{filename}"):
+                camera_bank_path = f"{memory_bank_path}/{filename}"
+                break
+        else:
+            raise RuntimeError(f"No Camera JSON file found under {memory_bank_path}")
+        memory_cameras = json.load(open(camera_bank_path))
 
         # We share the same memory bank. Do not store intermediate results for now; preload them into memory.
-        ref_image_list = glob(f"{memory_bank_path}/images/*.png")
-        ref_image_list = sorted(ref_image_list)
-        ref_depth_list = glob(f"{memory_bank_path}/depths/*.png")
-        ref_depth_list = sorted(ref_depth_list)
+        ref_images = load_video(f"{memory_bank_path}/render.mp4")
+        depth_images = np.load(f"{memory_bank_path}/depth_images.npy")
+        ref_validity_mask = load_video(f"{memory_bank_path}/render_depth_mask.mp4")
 
-        tasks = [(i, d, memory_cameras) for i, d in zip(ref_image_list, ref_depth_list)]
+        if not ref_images:
+            raise RuntimeError(f"No rendered panorama frames found in {memory_bank_path}/render.mp4")
+        if not ref_validity_mask:
+            raise RuntimeError(f"No depth validity-mask frames found in {memory_bank_path}/render_depth_mask.mp4")
 
-        def _load_item(args):
-            img_p, dep_p, cam_dict = args
-            key = img_p.split('/')[-1].split('.')[0]
-            view_id, traj_id = img_p.split('/')[-4], img_p.split('/')[-3]
-            fname = f"{view_id}/{traj_id}/{key}"
-            return (
-                np.array(cam_dict[key]['extrinsic']),
-                np.array(cam_dict[key]['intrinsic']),
-                Image.open(img_p).convert('RGB'),
-                load_16bit_png_depth(dep_p),
-                fname
+        if depth_images.ndim == 4 and depth_images.shape[1] == 1:
+            depth_images = depth_images[:, 0]
+        elif depth_images.ndim != 3:
+            raise ValueError(
+                f"Expected depth_images.npy with shape [F, 1, H, W] or [F, H, W], "
+                f"got {depth_images.shape}"
             )
 
-        with ThreadPoolExecutor(max_workers=8) as executor:
-            # map keeps result order consistent with task order.
-            results = list(tqdm(executor.map(_load_item, tasks), total=len(tasks), desc="Loading memory bank...", disable=rank != 0))
+        nframes = len(ref_images)
+        if len(ref_validity_mask) != nframes or depth_images.shape[0] != nframes:
+            raise ValueError(
+                f"Panorama render count mismatch in {memory_bank_path}: "
+                f"{nframes} RGB frames, {depth_images.shape[0]} depth frames, "
+                f"{len(ref_validity_mask)} validity-mask frames"
+            )
 
-        if results:
-            self.ref_w2cs, self.ref_Ks, self.ref_frames, self.ref_depths, self.fnames = map(list, zip(*results))
+        validity_masks = np.stack([
+            np.asarray(frame.convert("L")) < 128
+            for frame in ref_validity_mask
+        ])
+        if validity_masks.shape != depth_images.shape:
+            raise ValueError(
+                f"Depth and validity-mask shapes differ: "
+                f"{depth_images.shape} vs {validity_masks.shape}"
+            )
+        expected_image_size = (depth_images.shape[2], depth_images.shape[1])
+        if any(frame.size != expected_image_size for frame in ref_images):
+            raise ValueError(
+                f"RGB frame size does not match rendered depth size {expected_image_size}"
+            )
+
+        # The rendered mask is white for missing depth; keep only valid positive z-buffer values.
+        depth_validity = validity_masks & np.isfinite(depth_images) & (depth_images > 0)
+        depth_images = np.where(depth_validity, depth_images, 0).astype(np.float32)
+
+        if "extrinsic" in memory_cameras or "extrinsics" in memory_cameras:
+            camera_w2cs = np.asarray(
+                memory_cameras.get("extrinsic", memory_cameras.get("extrinsics")),
+                dtype=np.float32,
+            )
+            camera_intrinsics = np.asarray(
+                memory_cameras.get("intrinsic", memory_cameras.get("intrinsics")),
+                dtype=np.float32,
+            )
         else:
-            self.ref_w2cs, self.ref_Ks, self.ref_frames, self.ref_depths, self.fnames = [], [], [], [], []
+            camera_records = [
+                memory_cameras[key]
+                for key in sorted(memory_cameras)
+                if isinstance(memory_cameras[key], dict)
+                and "extrinsic" in memory_cameras[key]
+                and "intrinsic" in memory_cameras[key]
+            ]
+            if len(camera_records) != nframes:
+                raise ValueError(
+                    f"Expected {nframes} per-frame camera records in {camera_bank_path}, "
+                    f"found {len(camera_records)}"
+                )
+            camera_w2cs = np.stack(
+                [np.asarray(camera["extrinsic"], dtype=np.float32) for camera in camera_records]
+            )
+            camera_intrinsics = np.stack(
+                [np.asarray(camera["intrinsic"], dtype=np.float32) for camera in camera_records]
+            )
 
-        self.ref_w2cs = torch.from_numpy(np.stack(self.ref_w2cs, axis=0)).to(dtype=torch.float32, device=device)
-        self.ref_Ks = torch.from_numpy(np.stack(self.ref_Ks, axis=0)).to(dtype=torch.float32, device=device)
+        if camera_w2cs.ndim == 2:
+            camera_w2cs = camera_w2cs[None]
+        if camera_intrinsics.ndim == 2:
+            camera_intrinsics = camera_intrinsics[None]
+        if camera_w2cs.shape != (nframes, 4, 4) or camera_intrinsics.shape != (nframes, 3, 3):
+            raise ValueError(
+                f"Expected {nframes} camera matrices with shapes [F, 4, 4] and [F, 3, 3], "
+                f"got {camera_w2cs.shape} and {camera_intrinsics.shape}"
+            )
+
+        self.ref_w2cs = torch.from_numpy(camera_w2cs).to(dtype=torch.float32, device=device)
+        self.ref_Ks = torch.from_numpy(camera_intrinsics).to(dtype=torch.float32, device=device)
+        self.ref_frames = [frame.convert("RGB") for frame in ref_images]
+        self.ref_depths = [depth_images[i] for i in range(nframes)]
+        self.fnames = [f"start_frame/{i:04d}" for i in range(nframes)]
         self.mem_size = len(self.ref_frames)
         self.align_start_index = self.mem_size
         rank0_log(f"Initialized panorama memory size: {self.mem_size}")
@@ -1153,7 +1224,7 @@ class PanoramaMemoryBank:
             self.moge_model = moge_model
         self.moge_model.eval()
 
-        rank0_log(f"Initializing SAM3 Model...")
+        rank0_log(f"Initializing SAM3 Model...") 
         if sam3_model is None or sam3_processor is None:
             from transformers import Sam3VideoModel, Sam3VideoProcessor
             self.sam3_model = Sam3VideoModel.from_pretrained("facebook/sam3").to(device, dtype=torch.bfloat16)
@@ -1657,6 +1728,7 @@ class PanoramaMemoryBank:
         # Phase 1: Build the global video mapping and assign videos to different ranks.
         # =====================================================================
         rank0_log(f"Starting alignment of Scene {self.root_path}")
+        rank0_log(f"Debug mode {debug_mode}")
         video_names = []
         global_video_indices_map = dict()
 
@@ -1715,7 +1787,10 @@ class PanoramaMemoryBank:
                 for i in range(N_align):
                     moge_pred = self.moge_model.infer(gen_tensor[i:i + 1])
                     fname = self.fnames[global_indices[i]]
-                    if os.path.exists(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy"):
+                    if fname.startswith("start_frame"):
+                        print(f"Skipping depth load for startframe {fname}")
+                    elif os.path.exists(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy"):
+                        print(f"Loading file {self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy for {fname} ")
                         depth_wm = np.load(f"{self.world_mirror_dir}/results/depth/depth_{self.name_map[fname]}.npy")
                         depth_wm = cv2.resize(depth_wm, (moge_pred['depth'].shape[2], moge_pred['depth'].shape[1]), interpolation=cv2.INTER_NEAREST)
                         moge_pred['depth'] = torch.from_numpy(depth_wm).unsqueeze(0).to(self.device)
@@ -1776,6 +1851,7 @@ class PanoramaMemoryBank:
                 far_mask = mono_depth > depth_filter
 
                 if debug_mode:
+                    rank0_log(f"Saving to {self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}")
                     os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
                     gen_frames[local_i].save(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-image.png")
                     mask_ = mono_depths[local_i]["mask"][0].cpu().numpy()
@@ -1788,7 +1864,7 @@ class PanoramaMemoryBank:
                 try:
                     guided_depth, guided_depth_mask, guided_normal = get_guided_depth_infos_v2(w2c=updated_tar_w2cs[local_i], K=updated_tar_Ks[local_i],
                                                                                                prev_points3d=self.global_pcd.vertices, prev_normal=self.global_normal,
-                                                                                               height=self.image_height, width=self.image_width, device=self.device)
+                                                                                               height=self.image_height, width=self.image_width, render_height=self.render_height, render_width=self.render_width, device=self.device)
                     guided_depth_np = guided_depth.cpu().numpy()
                     # Compute percentile maps for guided depth and mono depth.
                     guided_mono_mask = (guided_depth_mask & mono_depth_mask).cpu().numpy()
@@ -1808,6 +1884,7 @@ class PanoramaMemoryBank:
                         mono_normal_rgb = ((mono_normal_vis + 1.0) / 2.0 * 255.0).clip(0, 255).astype(np.uint8)  # [H, W, 3]
 
                         # Save visualization results.
+                        rank0_log(f"Saving to {self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}")
                         os.makedirs(f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}", exist_ok=True)
                         colorize_depth(guided_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-guided-percentile.png")
                         colorize_depth(mono_depth_percentile, colormap="turbo", save_path=f"{self.root_path}/{self.results_path}/tmp_debug/{view_id}-{traj_id}/{fname}-mono-percentile.png")
@@ -1828,6 +1905,7 @@ class PanoramaMemoryBank:
                 except Exception as e:
                     color_print(f"[Alignment Rank{self.rank}] [Frame {view_id}/{traj_id}/{fname}] [Failed] Error in rendering guidance depth with Exception: {e}...", "error")
                     first_align_result = "failed"
+                    raise
 
                 if first_align_result in ("warning", "failed"):  # If guidance depth rendering fails, record the failed frame.
                     video_align_cache[video_name]["frames"][local_i] = {
@@ -1848,7 +1926,7 @@ class PanoramaMemoryBank:
                 pred_normal_world = tar_c2w[:3, :3].to(self.device) @ pred_normal_camera.reshape(-1, 3).T
                 pred_normal_world = pred_normal_world.T[:, :3]
                 if guided_normal is not None:
-                    pred_normal = pred_normal_world.reshape(self.image_height, self.image_width, 3)
+                    pred_normal = pred_normal_world.reshape(self.render_image_height, self.render_image_width, 3)
                     normal_angle_diff = compute_normal_angles(guided_normal, pred_normal)
                     normal_mask = (normal_angle_diff <= 90)
                 else:

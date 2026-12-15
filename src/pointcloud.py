@@ -83,6 +83,66 @@ def suppress_stdout_stderr():
             os.close(old_stdout_fd)
             os.close(old_stderr_fd)
 
+def point_rendering_deprecated(K, w2cs, points, colors, device, h, w, background_color=[0, 0, 0],
+                    render_radius=0.008, points_per_pixel=8, return_depth=False):
+    """
+    only support batchsize=1
+    :param K: [F,3,3]
+    :param w2cs: [F,4,4] opencv
+    :param points: [N,3]
+    :param colors: [N,3]
+    :param background_color: [-1,-1,-1]~[1,1,1]
+    :param mask: [1,1,H,W] 0 or 1
+    :return: render_rgbs, render_masks
+    """
+    nframe = w2cs.shape[0]
+
+    # depth contract
+    K = K.to(device)
+    w2cs = w2cs.to(device)
+    c2ws = w2cs.inverse()
+
+    if type(points) != torch.Tensor:
+        points = torch.tensor(points, dtype=torch.float32)
+    if type(colors) != torch.Tensor:
+        colors = torch.tensor(colors, dtype=torch.float32)
+    point_cloud = Pointclouds(points=[points.to(device)], features=[colors.to(device)]).extend(nframe)
+
+    # convert opencv to opengl coordinate
+    c2ws[:, :, 0] = - c2ws[:, :, 0]
+    c2ws[:, :, 1] = - c2ws[:, :, 1]
+    w2cs = c2ws.inverse()
+
+    focal_length = torch.stack([K[:, 0, 0], K[:, 1, 1]], dim=1)
+    principal_point = torch.stack([K[:, 0, 2], K[:, 1, 2]], dim=1)
+    image_shapes = torch.tensor([[h, w]]).repeat(nframe, 1)
+    cameras = PerspectiveCameras(focal_length=focal_length, principal_point=principal_point,
+                                 R=c2ws[:, :3, :3], T=w2cs[:, :3, -1], in_ndc=False,
+                                 image_size=image_shapes, device=device)
+
+    raster_settings = PointsRasterizationSettings(
+        image_size=(h, w),
+        radius=render_radius,
+        points_per_pixel=points_per_pixel
+    )
+
+    renderer = PointsZbufRenderer(
+        rasterizer=PointsRasterizer(cameras=cameras, raster_settings=raster_settings),
+        compositor=AlphaCompositor(background_color=background_color)
+    )
+
+    with suppress_stdout_stderr():
+        render_rgbs, zbuf, _ = renderer(point_cloud)  # rgb:[f,h,w,3]
+
+    if not return_depth:
+        render_masks = (zbuf[..., 0:1] == -1).float()  # [f,h,w,1]
+        render_rgbs = einops.rearrange(render_rgbs, "f h w c -> f c h w")  # [f,3,h,w]
+        render_masks = einops.rearrange(render_masks, "f h w c -> f c h w")  # [f,1,h,w]
+
+        return render_rgbs, render_masks
+    else:
+        render_depth = einops.rearrange(zbuf, "f h w c -> f c h w")  # [f,1,h,w]
+        return render_rgbs, render_depth
 
 def point_rendering(K, w2cs, points, colors, device, h, w, background_color=[0, 0, 0],
                     render_radius=0.008, points_per_pixel=8, return_depth=False, debug_depth_visualization=False):

@@ -68,12 +68,12 @@ def sort_trajs(scene_path):
 
 def recon_sort_trajs(scene_path):
     # # Generation order: eloop --> up --> right --> left
-    # total_list = [f"{scene_path}/traj_eloop/render.mp4",
-    #               f"{scene_path}/traj_up/render.mp4",
-    #               f"{scene_path}/traj_right/render.mp4",
-    #               f"{scene_path}/traj_left/render.mp4"]
+    total_list = [f"{scene_path}/traj_eloop/render.mp4",
+                  f"{scene_path}/traj_up/render.mp4",
+                  f"{scene_path}/traj_right/render.mp4",
+                  f"{scene_path}/traj_left/render.mp4"]
 
-    total_list = glob(os.path.join(scene_path, "**", "render.mp4"), recursive=True)
+    # total_list = glob(os.path.join(scene_path, "**", "render.mp4"), recursive=True)
 
     return total_list
 
@@ -113,7 +113,10 @@ def load_mutli_traj_dataset(cfg, input_path, output_path, view_id, traj_id, devi
         if task_type == "panorama":
             pil_image = Image.open(f"{input_path}/{view_id}/start_frame.png")
         else:
-            pil_image = Image.open(f"{input_path}/image.png")
+            if os.path.exists(f"{input_path}/image.png"):
+                pil_image = Image.open(f"{input_path}/image.png")
+            else:
+                pil_image = Image.open(f"{input_path}/image.jpg")
     origin_w, origin_h = pil_image.size
     height, width = assign_scale(origin_h, origin_w, scale_map=cfg.scale_map)
     pil_image = pil_image.resize((width, height), Image.Resampling.BICUBIC)
@@ -149,7 +152,14 @@ def load_mutli_traj_dataset(cfg, input_path, output_path, view_id, traj_id, devi
         meta["render_mask"] = meta["render_mask"][:, :, indices]
 
     # load camera
-    cam_info = json.load(open(f"{input_path}/{view_id}/{traj_id}/camera.json"))
+    camera_path = next(
+        (f"{input_path}/{view_id}/{traj_id}/{name}" for name in ("camera.json", "cameras.json")
+         if os.path.isfile(f"{input_path}/{view_id}/{traj_id}/{name}")),
+        None,
+    )
+    if camera_path is None:
+        raise FileNotFoundError(f"No camera.json or cameras.json found in {input_path}")
+    cam_info = json.load(open(camera_path))
     w2cs = torch.tensor(np.array(cam_info["extrinsic"]), dtype=torch.float32, device=device)
     intrinsic = torch.tensor(np.array(cam_info["intrinsic"]), dtype=torch.float32, device=device)
     intrinsic[:, 0, :] = intrinsic[:, 0, :] / origin_w * width

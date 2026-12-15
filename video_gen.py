@@ -25,7 +25,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 timer = Timer()
 
 SAM3_REPO_ID = "facebook/sam3"
-MOGE_ID = "Ruicheng/moge-2-vitl-normal"
+MOGE_ID = "microsoft/moge-2-vitl-normal"
 
 if __name__ == '__main__':
     # == parse configs ==
@@ -147,16 +147,16 @@ if __name__ == '__main__':
                 rank0_log(f"Scene {scene.split('/')[-1]}: aligned_pcd.ply exists, skip.")
                 continue
 
-            for ext in ["png", "jpg", "jpeg"]:
-                image_path = f"{scene}/image.{ext}"
-                if os.path.exists(image_path):
-                    width, height = imagesize.get(image_path)
-                    break
-            else:
-                raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene}")
+            # for ext in ["png", "jpg", "jpeg"]:
+            #     image_path = f"{scene}/image.{ext}"
+            #     if os.path.exists(image_path):
+            #         width, height = imagesize.get(image_path)
+            #         break
+            # else:
+            #     raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene}")
             rank0_log("Enable memory control, initializing memory bank.")
             with timer.track("[IO] Memory Bank Initialization"):
-                memory_bank = PanoramaMemoryBank(root_path=scene, image_width=width, image_height=height, device=device, nframe=worldstereo.cfg.nframe,
+                memory_bank = PanoramaMemoryBank(root_path=scene, image_width=width, image_height=height, render_image_height=640, render_image_width=640, device=device, nframe=worldstereo.cfg.nframe,
                                                  max_reference=args.max_reference, align_nframe=args.align_nframe, rank=sp_rank, world_size=sp_size, moge_model=moge_model,
                                                  sam3_model=sam3_model, sam3_processor=sam3_processor, results_name=args.model_type, valid_threshold=0.15, pts_num=args.downsampled_pts,
                                                  kb_anomaly_percentile=args.kb_anomaly_percentile, pcd_nb_neighbors=args.pcd_nb_neighbors, pcd_std_ratio=args.pcd_std_ratio)
@@ -246,11 +246,12 @@ if __name__ == '__main__':
                 dist.barrier()
 
                 with timer.track("Memory bank Alignment"):
-                    memory_bank.alignment(debug_mode=False)
+                    memory_bank.alignment(debug_mode=True)
                 dist.barrier()
 
                 # memory bank over, export pcd
                 with timer.track("[IO] Save final aligned pointcloud (update memory)"):
+                    Path(f"{output_path}/generation_bank_{args.model_type}").mkdir(parents=True, exist_ok=True)
                     memory_bank.export_pcd(f"{output_path}/generation_bank_{args.model_type}", N_points=args.downsampled_pts)
                 dist.barrier()
 
