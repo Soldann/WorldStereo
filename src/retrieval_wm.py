@@ -1864,7 +1864,7 @@ class PanoramaMemoryBank:
                 try:
                     guided_depth, guided_depth_mask, guided_normal = get_guided_depth_infos_v2(w2c=updated_tar_w2cs[local_i], K=updated_tar_Ks[local_i],
                                                                                                prev_points3d=self.global_pcd.vertices, prev_normal=self.global_normal,
-                                                                                               height=self.image_height, width=self.image_width, render_height=self.render_height, render_width=self.render_width, device=self.device)
+                                                                                               height=self.image_height, width=self.image_width, render_height=self.render_image_height, render_width=self.render_image_width, device=self.device)
                     guided_depth_np = guided_depth.cpu().numpy()
                     # Compute percentile maps for guided depth and mono depth.
                     guided_mono_mask = (guided_depth_mask & mono_depth_mask).cpu().numpy()

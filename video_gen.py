@@ -147,13 +147,13 @@ if __name__ == '__main__':
                 rank0_log(f"Scene {scene.split('/')[-1]}: aligned_pcd.ply exists, skip.")
                 continue
 
-            # for ext in ["png", "jpg", "jpeg"]:
-            #     image_path = f"{scene}/image.{ext}"
-            #     if os.path.exists(image_path):
-            #         width, height = imagesize.get(image_path)
-            #         break
-            # else:
-            #     raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene}")
+            for ext in ["png", "jpg", "jpeg"]:
+                image_path = f"{scene}/image.{ext}"
+                if os.path.exists(image_path):
+                    width, height = imagesize.get(image_path)
+                    break
+            else:
+                raise FileNotFoundError(f"Could not find image.png, image.jpg, or image.jpeg in {scene}")
             rank0_log("Enable memory control, initializing memory bank.")
             with timer.track("[IO] Memory Bank Initialization"):
                 memory_bank = PanoramaMemoryBank(root_path=scene, image_width=width, image_height=height, render_image_height=640, render_image_width=640, device=device, nframe=worldstereo.cfg.nframe,
